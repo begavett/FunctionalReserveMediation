@@ -1,0 +1,1080 @@
+---
+title: "Neurodegeneration to clinical impairment: Serial mediation pathways moderated by cognitive and functional reserve"
+author: "| Brandon E. Gavett^1\\†^, Evan Fletcher^1^, Keith Widaman^2^, Sarah Tomaszewski
+  Farias^1^, and Dan Mungas^1^ (author order and other co-authors TBD)\n|
+  1. Department of Neurology, University of California Davis School of Medicine, Sacramento,
+  CA, USA\n| 2. University of California, Riverside\n
+  Email: bgavett@health.ucdavis.edu (BEG)\n"
+date: "`r Sys.Date()`"
+output: word_document
+header-includes:
+- \usepackage{setspace}
+- \doublespacing
+- \usepackage{lineno}
+- \linenumbers
+css: style.css
+csl: a&d.csl
+bibliography: refs.bib
+geometry: margin=1in
+always_allow_html: true
+---
+
+
+```{r setup, include = FALSE}
+# https://alz-journals.onlinelibrary.wiley.com/hub/journal/15525279/homepage/author-guidelines
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, error = FALSE, warning = FALSE)
+```
+
+```{r init}
+pacman::p_load(brms, performance, tidyr, dplyr, ggplot2, posterior, hablar, 
+               readr, sjlabelled, lme4, psych, brms, lavaan, janitor, data.table,
+               WeightIt, posterior, broom.mixed, officer, readxl, tableone,
+               forcats, kableExtra, magrittr, bayesplot, tidybayes, ggdist, pander)
+# source('/Users/brandon/Dropbox/Projects/APPROX-CR Kaiser/src/merge_akls_mri_pet.R')
+# source("~/Dropbox/Research/Code/box_dir.R")
+# source("~/Dropbox/Research/Code/blom_transform.R")
+# source("src/summarize_mediation.R")
+# source("src/helper.R")
+
+analysis_sample_data <- readRDS("../Analysis/analysis_sample_data.Rds")
+full_data_first_imputation <- readRDS("../Analysis/full_data_first_imputation.Rds")
+
+p1d <- function(x) {
+  sprintf("%.1f", x)
+}
+p2d <- function(x) {
+  sprintf("%.2f", x)
+}
+p3d <- function(x) {
+  sprintf("%.3f", x)
+}
+```
+
+```{r results}
+dat_adrc <- readRDS("~/Dropbox/Projects/FunctionalReserveMediation/Data/dat_adrc.Rds")
+brms_med_fit <- readRDS("~/Dropbox/Projects/FunctionalReserveMediation/Analysis/alldraws_med5.rds")
+# brms_med_fit <- readRDS("~/Dropbox/Projects/FunctionalReserveMediation/Analysis/test_med.rds") # small version for testing
+test_summary_cn_nat <- readRDS("~/Dropbox/Projects/FunctionalReserveMediation/Analysis/test_summary_cn_nat.Rds")
+test_summary_mci_nat <- readRDS("~/Dropbox/Projects/FunctionalReserveMediation/Analysis/test_summary_mci_nat.Rds")
+test_summary_dem_nat <- readRDS("~/Dropbox/Projects/FunctionalReserveMediation/Analysis/test_summary_dem_nat.Rds")
+```
+
+```{r demogs}
+demog_dat <- brms_med_fit$data %>%
+  filter(T3 == 0) %>%
+  left_join(dat_adrc %>%
+              arrange(id, time) %>%
+              group_by(id) %>% 
+              mutate(dx_T0 = if(any(!is.na(T0) & T0 == 0)) dx[which(!is.na(T0) & T0 == 0)[1]] else NA,
+                     dx_T3 = if(any(!is.na(T3) & T3 == 0)) dx[which(!is.na(T3) & T3 == 0)[1]] else NA,
+                     dxChg = paste0(dx_T0, " to ", dx_T3),
+                     CDRSB_T0 = if(any(!is.na(T0) & T0 == 0)) cdrsum[which(!is.na(T0) & T0 == 0)[1]] else NA,
+                     CDRSB_T3 = if(any(!is.na(T3) & T3 == 0)) cdrsum[which(!is.na(T3) & T3 == 0)[1]] else NA,
+                     fu_yrs = max(time)) %>%
+              ungroup() %>%
+              filter(T3 == 0) %>% 
+              select(id, dxbl, dxChg, dx_T3, CDRSB_T0, CDRSB_T3, fu_yrs),
+            by = "id") %>%
+  mutate(age = age70 + 70,
+         edu = edu12 + 12,
+         e4F = factor(e4, levels = 0:1, labels = c("Negative", "Positive")),
+         CDR_SB = round(cdr36/2),
+         sexF = factor(female, levels = 0:1, labels = c("Male", "Female")))
+
+table1 <- CreateTableOne(data = demog_dat,
+                         vars = c("age", "edu", "sexF", "race", "e4F", "USIntT0blom", "VMEFT0blom", "ECogT0blom", "CDRSB_T0", "CDR_SB", "dx_T3"),
+                         strata = "dxbl",
+                         addOverall = TRUE,
+                         includeNA = TRUE,
+                         test = FALSE) %>%
+  print(printToggle = FALSE) %>%
+  data.frame() %>%
+  mutate(Variable = rownames(.)) %>%
+  relocate(Variable)
+```
+
+```{r regression table}
+table2 <- fixef(brms_med_fit) %>%
+  data.frame() %>%
+  mutate(Term = rownames(.),
+         across(Estimate:Q97.5, \(x) round(x, digits = 3))) %>%
+  relocate(Term) %>%
+  arrange(Term)
+```
+
+```{r counterfactuals}
+# Choose a reference covariate profile (or average over observed W later)
+cn_ref <- data.frame(
+  age70  = 3.54,
+  edu12  = 1.82,
+  female = 1,
+  race   = "White",
+  e4     = 0,
+  VMEFT0blom_nat = 0.52,
+  ECogT0blom_nat = 0.38,
+  CDRT0blom = -0.45,
+  #USSlopeblom = 0,
+  id     = NA   # exclude REs
+)
+
+mci_ref <- data.frame(
+  age70  = 5.69,
+  edu12  = 2.53,
+  female = 1,
+  race   = "White",
+  e4     = 1,
+  VMEFT0blom_nat = -0.45,
+  ECogT0blom_nat = -0.31,
+  CDRT0blom = 0.37,
+  #USSlopeblom = 0,
+  id     = NA   # exclude REs
+)
+
+
+dem_ref <- data.frame(
+  age70  = 9.31,
+  edu12  = 0.31,
+  female = 0,
+  race   = "White",
+  e4     = 0,
+  VMEFT0blom_nat = -0.78,
+  ECogT0blom_nat = -1.03,
+  CDRT0blom = 1.32,
+  #USSlopeblom = 0,
+  id     = NA   # exclude REs
+)
+
+
+
+
+nat_med_res <- data.frame(Effect = c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                     "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                     "Union Signature → SENAS → ECog → CDR-SB"),
+                          CognitivelyNormal = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Median),
+                                                test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Median),
+                                                test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Median),
+                                                test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Median),
+                                                test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Median),
+                                                test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Median)),
+                          CNLow = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Low95),
+                                    test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Low95),
+                                    test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Low95),
+                                    test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Low95),
+                                    test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Low95),
+                                    test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Low95)),
+                          CNHi = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Hi95),
+                                   test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Hi95),
+                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Hi95),
+                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Hi95),
+                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Hi95),
+                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Hi95)),
+                          MCI = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Median),
+                                  test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Median),
+                                  test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Median),
+                                  test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Median),
+                                  test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Median),
+                                  test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Median)),
+                          MCILow = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Low95),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Low95),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Low95),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Low95),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Low95),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Low95)),
+                          MCIHi = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Hi95),
+                                    test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Hi95),
+                                    test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Hi95),
+                                    test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Hi95),
+                                    test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Hi95),
+                                    test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Hi95)),
+                          Dementia = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Median),
+                                       test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Median),
+                                       test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Median),
+                                       test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Median),
+                                       test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Median),
+                                       test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Median)),
+                          DementiaLow = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Low95),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Low95),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Low95),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Low95),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Low95),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Low95)),
+                          DementiaHi = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 0) %>% pull(Hi95),
+                                         test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 0) %>% pull(Hi95),
+                                         test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 0) %>% pull(Hi95),
+                                         test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 0) %>% pull(Hi95),
+                                         test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 0) %>% pull(Hi95),
+                                         test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 0) %>% pull(Hi95))) %>%
+  mutate(across(where(is.numeric), \(x) round(x, 3)),
+         CN_Text = paste0(CognitivelyNormal, " (95% CI [", CNLow, ", ", CNHi, "])"),
+         MCI_Text = paste0(MCI, " (95% CI [", MCILow, ", ", MCIHi, "])"),
+         DEM_Text = paste0(Dementia, " (95% CI [", DementiaLow, ", ", DementiaHi, "])"),
+         CN_Tab = paste0(CognitivelyNormal, " [", CNLow, ", ", CNHi, "]"),
+         MCI_Tab = paste0(MCI, " [", MCILow, ", ", MCIHi, "]"),
+         DEM_Tab = paste0(Dementia, " [", DementiaLow, ", ", DementiaHi, "]"))
+
+
+``` 
+
+```{r cr summaries}
+cr1fr0_med_res <- data.frame(Effect = c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                        "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                        "Union Signature → SENAS → ECog → CDR-SB"),
+                             CognitivelyNormal = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Median)),
+                             CNLow = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Low95)),
+                             CNHi = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Hi95)),
+                             MCI = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Median)),
+                             MCILow = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Low95)),
+                             MCIHi = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Hi95)),
+                             Dementia = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Median)),
+                             DementiaLow = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Low95)),
+                             DementiaHi = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 0) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 0) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 0) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 0) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 0) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 0) %>% pull(Hi95))) %>%
+  mutate(across(where(is.numeric), \(x) round(x, 3)),
+         CN_Text = paste0(CognitivelyNormal, " (95% CI [", CNLow, ", ", CNHi, "])"),
+         MCI_Text = paste0(MCI, " (95% CI [", MCILow, ", ", MCIHi, "])"),
+         DEM_Text = paste0(Dementia, " (95% CI [", DementiaLow, ", ", DementiaHi, "])"))
+
+
+cr0fr1_med_res <- data.frame(Effect = c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                        "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                        "Union Signature → SENAS → ECog → CDR-SB"),
+                             CognitivelyNormal = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Median)),
+                             CNLow = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Low95)),
+                             CNHi = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Hi95)),
+                             MCI = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Median)),
+                             MCILow = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Low95)),
+                             MCIHi = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Hi95)),
+                             Dementia = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Median)),
+                             DementiaLow = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Low95)),
+                             DementiaHi = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 0, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 0, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 0, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 0, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 0, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 0, FR == 1) %>% pull(Hi95))) %>%
+  mutate(across(where(is.numeric), \(x) round(x, 3)),
+         CN_Text = paste0(CognitivelyNormal, " (95% CI [", CNLow, ", ", CNHi, "])"),
+         MCI_Text = paste0(MCI, " (95% CI [", MCILow, ", ", MCIHi, "])"),
+         DEM_Text = paste0(Dementia, " (95% CI [", DementiaLow, ", ", DementiaHi, "])"),
+         CN_Tab = paste0(CognitivelyNormal, " [", CNLow, ", ", CNHi, "]"),
+         MCI_Tab = paste0(MCI, " [", MCILow, ", ", MCIHi, "]"),
+         DEM_Tab = paste0(Dementia, " [", DementiaLow, ", ", DementiaHi, "]"))
+
+cr1fr1_med_res <- data.frame(Effect = c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                        "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                        "Union Signature → SENAS → ECog → CDR-SB"),
+                             CognitivelyNormal = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Median),
+                                                   test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Median)),
+                             CNLow = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Low95),
+                                       test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Low95)),
+                             CNHi = c(test_summary_cn_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Hi95),
+                                      test_summary_cn_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Hi95)),
+                             MCI = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Median),
+                                     test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Median)),
+                             MCILow = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Low95),
+                                        test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Low95)),
+                             MCIHi = c(test_summary_mci_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Hi95),
+                                       test_summary_mci_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Hi95)),
+                             Dementia = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Median),
+                                          test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Median)),
+                             DementiaLow = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Low95),
+                                             test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Low95)),
+                             DementiaHi = c(test_summary_dem_nat$med_results %>% filter(Effect == "TE", CR == 1, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NDE", CR == 1, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE", CR == 1, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1", CR == 1, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M2", CR == 1, FR == 1) %>% pull(Hi95),
+                                            test_summary_dem_nat$med_results %>% filter(Effect == "NIE_M1M2", CR == 1, FR == 1) %>% pull(Hi95))) %>%
+  mutate(across(where(is.numeric), \(x) round(x, 3)),
+         CN_Text = paste0(CognitivelyNormal, " (95% CI [", CNLow, ", ", CNHi, "])"),
+         MCI_Text = paste0(MCI, " (95% CI [", MCILow, ", ", MCIHi, "])"),
+         DEM_Text = paste0(Dementia, " (95% CI [", DementiaLow, ", ", DementiaHi, "])"),
+         CN_Tab = paste0(CognitivelyNormal, " [", CNLow, ", ", CNHi, "]"),
+         MCI_Tab = paste0(MCI, " [", MCILow, ", ", MCIHi, "]"),
+         DEM_Tab = paste0(Dementia, " [", DementiaLow, ", ", DementiaHi, "]"))
+
+```
+
+```{r cr comparisons}
+cr_te_cn <- quantile(test_summary_cn_nat$effect_draws$CR1_FR0$TE - test_summary_cn_nat$effect_draws$`CR-1_FR0`$TE, c(.025, .5, .975))
+cr_te_mci <- quantile(test_summary_mci_nat$effect_draws$CR1_FR0$TE - test_summary_mci_nat$effect_draws$`CR-1_FR0`$TE, c(.025, .5, .975))
+cr_te_dem <- quantile(test_summary_dem_nat$effect_draws$CR1_FR0$TE - test_summary_dem_nat$effect_draws$`CR-1_FR0`$TE, c(.025, .5, .975))
+
+cr_de_cn <- quantile(test_summary_cn_nat$effect_draws$CR1_FR0$NDE - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NDE, c(.025, .5, .975))
+cr_de_mci <- quantile(test_summary_mci_nat$effect_draws$CR1_FR0$NDE - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NDE, c(.025, .5, .975))
+cr_de_dem <- quantile(test_summary_dem_nat$effect_draws$CR1_FR0$NDE - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NDE, c(.025, .5, .975))
+
+cr_nie_cn <- quantile(test_summary_cn_nat$effect_draws$CR1_FR0$NIE - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE, c(.025, .5, .975))
+cr_nie_mci <- quantile(test_summary_mci_nat$effect_draws$CR1_FR0$NIE - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE, c(.025, .5, .975))
+cr_nie_dem <- quantile(test_summary_dem_nat$effect_draws$CR1_FR0$NIE - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE, c(.025, .5, .975))
+
+cr_nieM1M2_cn <- quantile(test_summary_cn_nat$effect_draws$CR1_FR0$NIE_M1M2 - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE_M1M2, c(.025, .5, .975))
+cr_nieM1M2_mci <- quantile(test_summary_mci_nat$effect_draws$CR1_FR0$NIE_M1M2 - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE_M1M2, c(.025, .5, .975))
+cr_nieM1M2_dem <- quantile(test_summary_dem_nat$effect_draws$CR1_FR0$NIE_M1M2 - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE_M1M2, c(.025, .5, .975))
+
+cr_nieM1_cn <- quantile(test_summary_cn_nat$effect_draws$CR1_FR0$NIE_M1 - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE_M1, c(.025, .5, .975))
+cr_nieM1_mci <- quantile(test_summary_mci_nat$effect_draws$CR1_FR0$NIE_M1 - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE_M1, c(.025, .5, .975))
+cr_nieM1_dem <- quantile(test_summary_dem_nat$effect_draws$CR1_FR0$NIE_M1 - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE_M1, c(.025, .5, .975))
+
+cr_nieM2_cn <- quantile(test_summary_cn_nat$effect_draws$CR1_FR0$NIE_M2 - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE_M2, c(.025, .5, .975))
+cr_nieM2_mci <- quantile(test_summary_mci_nat$effect_draws$CR1_FR0$NIE_M2 - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE_M2, c(.025, .5, .975))
+cr_nieM2_dem <- quantile(test_summary_dem_nat$effect_draws$CR1_FR0$NIE_M2 - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE_M2, c(.025, .5, .975))
+
+cr_est <- data.frame(Effect = c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                "Union Signature → SENAS → ECog → CDR-SB"),
+                     CognitivelyNormal = c(cr_te_cn["50%"], cr_de_cn["50%"], cr_nie_cn["50%"], cr_nieM1_cn["50%"], cr_nieM2_cn["50%"], cr_nieM1M2_cn["50%"]),
+                     CNLow = c(cr_te_cn["2.5%"], cr_de_cn["2.5%"], cr_nie_cn["2.5%"], cr_nieM1_cn["2.5%"], cr_nieM2_cn["2.5%"], cr_nieM1M2_cn["2.5%"]),
+                     CNHi = c(cr_te_cn["97.5%"], cr_de_cn["97.5%"], cr_nie_cn["97.5%"], cr_nieM1_cn["97.5%"], cr_nieM2_cn["97.5%"], cr_nieM1M2_cn["97.5%"]),
+                     MCI = c(cr_te_mci["50%"], cr_de_mci["50%"], cr_nie_mci["50%"], cr_nieM1_mci["50%"], cr_nieM2_mci["50%"], cr_nieM1M2_mci["50%"]),
+                     MCILow = c(cr_te_mci["2.5%"], cr_de_mci["2.5%"], cr_nie_mci["2.5%"], cr_nieM1_mci["2.5%"], cr_nieM2_mci["2.5%"], cr_nieM1M2_mci["2.5%"]),
+                     MCIHi = c(cr_te_mci["97.5%"], cr_de_mci["97.5%"], cr_nie_mci["97.5%"], cr_nieM1_mci["97.5%"], cr_nieM2_mci["97.5%"], cr_nieM1M2_mci["97.5%"]),
+                     Dementia = c(cr_te_dem["50%"], cr_de_dem["50%"], cr_nie_dem["50%"], cr_nieM1_dem["50%"], cr_nieM2_dem["50%"], cr_nieM1M2_dem["50%"]),
+                     DementiaLow = c(cr_te_dem["2.5%"], cr_de_dem["2.5%"], cr_nie_dem["2.5%"], cr_nieM1_dem["2.5%"], cr_nieM2_dem["2.5%"], cr_nieM1M2_dem["2.5%"]),
+                     DementiaHi = c(cr_te_dem["97.5%"], cr_de_dem["97.5%"], cr_nie_dem["97.5%"], cr_nieM1_dem["97.5%"], cr_nieM2_dem["97.5%"], cr_nieM1M2_dem["97.5%"]))
+
+cr_est_long <- data.frame(Effect = rep(c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                         "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                         "Union Signature → SENAS → ECog → CDR-SB"), 3),
+                          Reference = rep(c("CN", "MCI", "Dementia"), each = 6),
+                          Median = c(cr_est$CognitivelyNormal, cr_est$MCI, cr_est$Dementia),
+                          Low95 = c(cr_est$CNLow, cr_est$MCILow, cr_est$DementiaLow),
+                          Hi95 = c(cr_est$CNHi, cr_est$MCIHi, cr_est$DementiaHi)) %>%
+  mutate(Reference = factor(Reference, levels = c("CN", "MCI", "Dementia")),
+         Effect = fct_inorder(Effect))
+
+
+
+# table3 <- cr_est %>%
+#   transmute(Effect = Effect,
+#             )
+```
+
+```{r fr comparisons}
+fr_te_cn <- quantile(test_summary_cn_nat$effect_draws$CR0_FR1$TE - test_summary_cn_nat$effect_draws$`CR0_FR-1`$TE, c(.025, .5, .975))
+fr_te_mci <- quantile(test_summary_mci_nat$effect_draws$CR0_FR1$TE - test_summary_mci_nat$effect_draws$`CR0_FR-1`$TE, c(.025, .5, .975))
+fr_te_dem <- quantile(test_summary_dem_nat$effect_draws$CR0_FR1$TE - test_summary_dem_nat$effect_draws$`CR0_FR-1`$TE, c(.025, .5, .975))
+
+fr_de_cn <- quantile(test_summary_cn_nat$effect_draws$CR0_FR1$NDE - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NDE, c(.025, .5, .975))
+fr_de_mci <- quantile(test_summary_mci_nat$effect_draws$CR0_FR1$NDE - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NDE, c(.025, .5, .975))
+fr_de_dem <- quantile(test_summary_dem_nat$effect_draws$CR0_FR1$NDE - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NDE, c(.025, .5, .975))
+
+fr_nie_cn <- quantile(test_summary_cn_nat$effect_draws$CR0_FR1$NIE - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE, c(.025, .5, .975))
+fr_nie_mci <- quantile(test_summary_mci_nat$effect_draws$CR0_FR1$NIE - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE, c(.025, .5, .975))
+fr_nie_dem <- quantile(test_summary_dem_nat$effect_draws$CR0_FR1$NIE - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE, c(.025, .5, .975))
+
+fr_nieM1M2_cn <- quantile(test_summary_cn_nat$effect_draws$CR0_FR1$NIE_M1M2 - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE_M1M2, c(.025, .5, .975))
+fr_nieM1M2_mci <- quantile(test_summary_mci_nat$effect_draws$CR0_FR1$NIE_M1M2 - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE_M1M2, c(.025, .5, .975))
+fr_nieM1M2_dem <- quantile(test_summary_dem_nat$effect_draws$CR0_FR1$NIE_M1M2 - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE_M1M2, c(.025, .5, .975))
+
+fr_nieM1_cn <- quantile(test_summary_cn_nat$effect_draws$CR0_FR1$NIE_M1 - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE_M1, c(.025, .5, .975))
+fr_nieM1_mci <- quantile(test_summary_mci_nat$effect_draws$CR0_FR1$NIE_M1 - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE_M1, c(.025, .5, .975))
+fr_nieM1_dem <- quantile(test_summary_dem_nat$effect_draws$CR0_FR1$NIE_M1 - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE_M1, c(.025, .5, .975))
+
+fr_nieM2_cn <- quantile(test_summary_cn_nat$effect_draws$CR0_FR1$NIE_M2 - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE_M2, c(.025, .5, .975))
+fr_nieM2_mci <- quantile(test_summary_mci_nat$effect_draws$CR0_FR1$NIE_M2 - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE_M2, c(.025, .5, .975))
+fr_nieM2_dem <- quantile(test_summary_dem_nat$effect_draws$CR0_FR1$NIE_M2 - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE_M2, c(.025, .5, .975))
+
+
+fr_est <- data.frame(Effect = c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                "Union Signature → SENAS → ECog → CDR-SB"),
+                     CognitivelyNormal = c(fr_te_cn["50%"], fr_de_cn["50%"], fr_nie_cn["50%"], fr_nieM1_cn["50%"], fr_nieM2_cn["50%"], fr_nieM1M2_cn["50%"]),
+                     CNLow = c(fr_te_cn["2.5%"], fr_de_cn["2.5%"], fr_nie_cn["2.5%"], fr_nieM1_cn["2.5%"], fr_nieM2_cn["2.5%"], fr_nieM1M2_cn["2.5%"]),
+                     CNHi = c(fr_te_cn["97.5%"], fr_de_cn["97.5%"], fr_nie_cn["97.5%"], fr_nieM1_cn["97.5%"], fr_nieM2_cn["97.5%"], fr_nieM1M2_cn["97.5%"]),
+                     MCI = c(fr_te_mci["50%"], fr_de_mci["50%"], fr_nie_mci["50%"], fr_nieM1_mci["50%"], fr_nieM2_mci["50%"], fr_nieM1M2_mci["50%"]),
+                     MCILow = c(fr_te_mci["2.5%"], fr_de_mci["2.5%"], fr_nie_mci["2.5%"], fr_nieM1_mci["2.5%"], fr_nieM2_mci["2.5%"], fr_nieM1M2_mci["2.5%"]),
+                     MCIHi = c(fr_te_mci["97.5%"], fr_de_mci["97.5%"], fr_nie_mci["97.5%"], fr_nieM1_mci["97.5%"], fr_nieM2_mci["97.5%"], fr_nieM1M2_mci["97.5%"]),
+                     Dementia = c(fr_te_dem["50%"], fr_de_dem["50%"], fr_nie_dem["50%"], fr_nieM1_dem["50%"], fr_nieM2_dem["50%"], fr_nieM1M2_dem["50%"]),
+                     DementiaLow = c(fr_te_dem["2.5%"], fr_de_dem["2.5%"], fr_nie_dem["2.5%"], fr_nieM1_dem["2.5%"], fr_nieM2_dem["2.5%"], fr_nieM1M2_dem["2.5%"]),
+                     DementiaHi = c(fr_te_dem["97.5%"], fr_de_dem["97.5%"], fr_nie_dem["97.5%"], fr_nieM1_dem["97.5%"], fr_nieM2_dem["97.5%"], fr_nieM1M2_dem["97.5%"]))
+
+fr_est_long <- data.frame(Effect = rep(c("Total Effect", "Natural Direct Effect", "Joint Natural Indirect Effect", 
+                                         "Union Signature → SENAS → CDR-SB", "Union Signature → ECog → CDR-SB",
+                                         "Union Signature → SENAS → ECog → CDR-SB"), 3),
+                          Reference = rep(c("CN", "MCI", "Dementia"), each = 6),
+                          Median = c(fr_est$CognitivelyNormal, fr_est$MCI, fr_est$Dementia),
+                          Low95 = c(fr_est$CNLow, fr_est$MCILow, fr_est$DementiaLow),
+                          Hi95 = c(fr_est$CNHi, fr_est$MCIHi, fr_est$DementiaHi)) %>%
+  mutate(Reference = factor(Reference, levels = c("CN", "MCI", "Dementia")),
+         Effect = fct_inorder(Effect))
+
+
+```
+
+```{r inclusion}
+
+# analysis_sample_data %>%
+#   arrange(T3) %>%
+#   distinct(id, .keep_all = TRUE) %>%
+#   psych::describe()
+
+# full_data_first_imputation %>%
+#   arrange(time) %>%
+#   distinct(id, .keep_all = TRUE) %>%
+#   psych::describe()
+
+excluded <- full_data_first_imputation %>%
+  anti_join(analysis_sample_data, by = "id") %>%
+  arrange(time) %>%
+  distinct(id, .keep_all = TRUE) 
+
+# excluded %>%
+#   psych::describe()
+#   
+
+
+```
+
+# Abstract
+
+## (*word limit: 150; currently around 160*)
+
+INTRODUCTION: Dementia is conceptualized as acquired cognitive impairment that interferes with functional independence. We formalized this conceptual model statistically and quantified how baseline cognitive and functional reserve moderated the indirect effects linking baseline neurodegeneration to downstream clinical disease severity.
+METHODS: Participants (N = 560) were from the UC Davis Alzheimer's Disease Research Center longitudinal cohort. Bayesian mixed effects regression estimated total, direct, and indirect effects linking baseline cortical thickness to Clinical Dementia Rating Sum of Boxes scores, serially mediated by cognitive performance and Everyday Cognition (ECog). Counterfactual simulations estimated the moderating effects of cognitive and functional reserve.
+RESULTS: Total and indirect effects were small in the cognitively normal condition but larger in the MCI and dementia conditions, with indirect effects involving the ECog most salient. Cognitive reserve had a slightly greater impact in MCI; functional reserve, in dementia.
+DISCUSSION: Pathways from baseline gray matter thickness to downstream clinical severity depend upon intermediate changes in everyday cognitive abilities and cognitive functioning, and can be attenuated by high baseline reserve.
+
+# 1. Background
+
+## (*word limit: 650; currently around 770*)
+
+Alzheimer’s disease and related neurodegenerative conditions typically involve a complex pattern of changes to brain, cognition, and everyday function that evolve over time and eventually lead to impairment performing activities of daily living [@aisenPath2025Understanding2017]. In the past several decades, considerable advances have been made toward identifying and measuring in vivo biomarkers of disease status and even modifying some elements of disease progression [@duboisBiomarkersAlzheimersDisease2023; @vandyckLecanemabEarlyAlzheimers2023].
+
+Implicit in the diagnostic criteria for dementia [@mckhannDiagnosisDementiaDue2011a] and mild cognitive impairment (MCI) [@albertDiagnosisMildCognitive2011a] is a temporal sequence of worsening cognition and activities of daily living, whereby neurodegenerative changes lead to cognitive decline that, in turn, disrupts functional independence [@liu-seifertCognitiveImpairmentPrecedes2015]. Scales that measure both cognition and independent function, such as the Clinical Dementia Rating Sum of Boxes (CDR-SB; @obryantStagingDementiaUsing2008a) are frequently chosen as primary endpoints in clinical trials for Alzheimer's disease therapeutics given their ability to capture this multidimensional nature of clinical disease severity [@coleySuitabilityClinicalDementia2011; @cedarbaumRationaleUseClinical2013; @cohenClinicalTrialEndpoints2022]. Nevertheless, comprehensive models linking neuropathology to clinical disease severity through mechanistic pathways involving cognition and everyday functioning tend to be used more conceptually [@jackTrackingPathophysiologicalProcesses2013], with relatively few studies operationalizing these pathways within an integrated statistical framework [@clausMediationAssociationAPOE2025; @mckenzieResidualReserveIndex2022b; @mckenzieTauAmyloidBiomarkers2023d]. Consequently, much remains unknown about how brain changes influence clinical expression of disease and how individual characteristics modify this expression [@sternWhitepaperDefiningInvestigating2020c]. 
+
+The construct of cognitive reserve has been proposed to explain why some individuals appear to be more resilient to the cognitive sequelae of neurodegeneration than others [@bettcherDynamicChangeCognitive2019a; @boyleIdentifyingLongitudinalCognitive2024; @sternBrainReserveCognitive2019]. A similar yet less developed conceptualization exists for functional reserve; that is, the capacity to maintain better independent functioning than expected based on brain and cognitive health [@kraalFunctionalReserveResidual2021]. The increased focus that has been placed on reserve and resilience in recent years signals the immense scientific and clinical value of understanding how potentially modifiable exposures (e.g., education) might help older adults delay the onset of cognitive and functional impairment in the presence of neuropathological changes [@songModifiableLifestyleFactors2022]. To guide resilience-promoting interventions, it is important to understand whether the resilience conferred by cognitive or functional reserve can be attributable to these constructs’ ability to moderate direct and indirect pathways linking neurodegeneration to clinical disease severity.
+
+Addressing such questions requires analytic methods capable of jointly estimating associations among numerous aging-associated processes as they unfold temporally, supported by high-quality longitudinal data from well-phenotyped cohorts. Advances in causal mediation [@hayesBaronKennyStatistical2009], including Bayesian methods, provide flexibility to accommodate multiple mediators (in serial and/or parallel), nonlinear outcomes, moderation, and can facilitate a counterfactual approach to interpreting results, allowing for more comprehensive and interpretable models of outcomes relevant to neurodegenerative pathologies [@alfonsRobustMediationAnalysis2025; @dasilvacastanheiraBayesianMediationAnalysis2024; @imaiGeneralApproachCausal2010; @miocevicTutorialBayesianPotential2018].
+
+The current study had two goals. The first goal was to model direct and indirect pathways from neurodegeneration at baseline (T0) to clinical disease severity, as measured by the CDR-SB, at the third wave of follow-up (T3). Neurodegeneration was measured by a signature region of cortical thickness in voxels that were chosen to maximally explain variance in the memory and executive function measures used here [@fletcherRobustBrainSignature2021c; @fletcherStatisticalValidationBrain2023a; @fletcherDatadrivenMultidomainBrain2024b]. Mediators along this pathway included: (1) a composite measure of episodic memory and executive function at the first wave of follow-up (T1) and (2) informant-reported change in cognitively-relevant everyday functional tasks at the second wave of follow-up (T2). A path diagram depicting our modeling approach is shown in Figure 1. The second goal was to use this model to test the moderation properties of reserve to support cognition and everyday function in the presence of neurodegeneration by simulating natural (i.e., empirical) and counterfactual (i.e., externally set) conditions for baseline cognition and everyday functioning. These counterfactual scenarios (holding neurodegeneration and demographics constant) allowed us to estimate the moderating influence of higher- (high reserve) or lower- (low reserve) than expected levels of baseline cognition/everyday functioning on direct and indirect pathways from baseline neurodegeneration to downstream clinical disease severity. We hypothesized that higher baseline cognitive and functional reserve would be associated with an attenuation of the indirect effects linking baseline cortical thickness to future CDR-SB scores.
+
+![Figure 1. Path diagram showing model for serial mediation of cortical thickness (Union Signature) @ T0 to CDR-SB @ T3 via SENAS Cognition @ T1 and ECog @ T2. Pre-baseline covariates include age, education, sex, race/ethnicity, and APOE e4 allele status. Baseline covariates measured at T0 include SENAS Cognition, ECog, and CDR-SB. External manipulation of the baseline SENAS Cognition and ECog scores (Hi/Avg/Lo) allows for the creation of counterfactual scenarios representing different levels of reserve (i.e., higher or lower cognitive or functional ability than is typical for a reference covariate profile with Union Signature and pre-baseline covariates held constant) as a way to study moderated mediation.](Figures/Figure1.png)
+
+# 2. Method
+
+## 2.1 Participants
+
+Participants were volunteers in a longitudinal research study at the University of California (UC) Davis Alzheimer’s Disease Research Center (ADRC). All participants received (approximately) annual multidisciplinary diagnostic evaluations that included a physical and neurological exam, neuroimaging, lab work, and neuropsychological testing. At each study visit, participants were assigned a consensus clinical diagnosis, based on standard diagnostic criteria, of normal cognition, MCI, or dementia, as described in detail previously [@chenProgressionNormalCognition2017; @fletcherBrainVolumeChange2018; @fariasLongitudinalTrajectoriesEveryday2013]. The National Alzheimer’s Coordinating Center Uniform Data Set Neuropsychological Battery [@weintraubVersion3Alzheimer2018] was used in making the annual diagnostic decisions. All participants signed informed consent, and all human subject involvement was overseen by institutional review boards at University of California at Davis, the Veterans Administration Northern California Health Care System, and San Joaquin General Hospital in Stockton, California. From an initial sample of `r full_data_first_imputation %>% pull(id) %>% unique() %>% length()` participants, we included those who had completed at least four study visits and at least one MRI scan (N = `r analysis_sample_data %>% pull(id) %>% unique() %>% length()`). As part of each study visit, standard demographic data, including age (years), sex/gender, years of education, and ethnic/racial identity was collected. In addition, APOE e4 genotype was collected for most participants.
+
+## 2.2 Measures
+
+### 2.2.1 Neuroimaging
+
+Neuroimaging analyses were based on 3D T1 structural MRI scans. All scans were acquired using one of Philips Eclipse, Siemens TrioTim or Prisma, or GE Signa, based on the following sequences. For the Philips and GE scanners, 3D FSPGR with the following parameters: TE: 2.9 msec, RT: 8.9 msec, Flip angle: 15 degrees, Slice thickness: 1.5mm, FOV 25×25 cm2, matrix: 256 × 256, giving 1mm2 in-plane voxels [@carmichaelMRIPredictorsCognitive2012]. For the Siemens scanners, MPRAGE with RT: 2.5 msec, Flip angle: 7 degrees, Slice thickness: 1.5mm, FOV 25×25 cm2 [@fletcherVamyloidHippocampalAtrophy2016].
+
+All images were processed by software developed at the Imaging of Dementia and Aging Laboratory at UC Davis. Image processing was performed as described previously [@dasRegistrationBasedCortical2009; @kochunovRegionalSpatialNormalization2001; @fletcherAdaptiveImageSegmentation2012a; @rueckertDiffeomorphicRegistrationUsing2006a; @fletcherConvolutionalNeuralNet2021; @fletcherEarlyBrainLoss2014]. Mean gray matter voxel thickness data was collected over an established region of interest that maximally explains variance in episodic memory and executive function [@fletcherDatadrivenMultidomainBrain2024b]; this signature region is referred to as the Union Signature. For some participants, MRI scans were performed at multiple study visits. Consequently, some participants’ MRI results were acquired using different field strengths (e.g., a 1.5T scanner at the first visit and a 3T scanner at a subsequent visit). Because differences in field strength can influence the resulting Union Signature values, we used a pre-defined algorithm to ensure consistent scaling of Union Signature values across field strengths. Higher Union Signature values indicate greater gray matter thickness in voxels shown to be most strongly associated with episodic memory and executive function.
+
+### 2.2.2 Neuropsychological Assessment
+
+Cognitive performance was measured using the Spanish and English Neuropsychological Assessment Scales (SENAS) [@mungasDevelopmentPsychometricallyMatched2000; @mungasSpanishEnglishNeuropsychological2004; @mungasSpanishEnglishNeuropsychological2005; @mungasCriterionreferencedValidityNeuropsychological2005]. The SENAS was designed using item response theory to provide equivalent psychometric characteristics when administered in English and in Spanish; it also avoids floor and ceiling effects and has equivalent measurement properties across ethnoracial groups and over time. Composite scores for episodic memory and executive function were used in the current study. The episodic memory composite is derived from a multi-trial supraspan list learning test and the executive function composite is based on tasks of verbal generativity (category and phonemic fluency) and working memory. Higher scores represent better cognitive ability.
+
+### 2.2.3 Informant-Reported Everyday Functioning
+
+Cognitively relevant everyday functioning was measured using the informant-report version of the Everyday Cognition (ECog) scale [@fariasMeasurementEverydayCognition2008; @fariasEverydayCognitionOlder2013]. The ECog consists of 39 items covering six domains: Everyday Memory, Language, Visuospatial Abilities, Planning, Organization, and Divided Attention. For each item, informants compare the participant’s current level of everyday functioning with how he or she functioned 10 years earlier. Ratings are made on a four-point scale: 1 = better or no change compared to 10 years earlier, 2 = questionably/occasionally worse, 3 = consistently a little worse, 4 = consistently much worse. For the current study, we used the total ECog score (i.e., the average of all six domain scores) but reverse coded such that higher scores were associated with better everyday cognitive abilities. 
+
+### 2.2.4 Clinical Examination
+
+During participants' study visit, their clinical examination includes administration of the Clinical Dementia Rating (CDR) [@morrisClinicalDementiaRating1993] by a trained and certified examiner. The CDR provides ordinal ratings (0 = none; 0.5 = very mild; 1 = mild; 2 = moderate; 3 = severe) of real world dysfunction in six domains: Memory, Orientation, Judgment & Problem Solving, Community Affairs, Home & Hobbies, & Personal Care. A sum of the six domain scores ("boxes") yields the CDR Sum of Boxes (CDR-SB) score, which can range from 0-18; higher scores indicate a greater level of clinical disease severity. The CDR-SB is a primary end point in Alzheimer's disease-focused clinical trials [@vandyckLecanemabEarlyAlzheimers2023].
+
+
+## 2.3 Data Analysis
+
+### 2.3.1 Data Preprocessing
+
+The current study seeks to study mediation by taking advantage of our cohort's rich longitudinal phenotyping, which allows for temporal separation among the variables of interest. Although every effort is made to collect as much data as possible at each study visit, missing data is common in longitudinal cognitive aging studies such as this. In addition, to minimize participant burden, neuroimaging is not performed at each study visit. Therefore, our approach to measuring gray matter thickness, cognition, and everyday functioning made use of all available longitudinal data. To this end, we jointly estimated each participant's Union Signature intercept at baseline (T0), their SENAS Episodic Memory and Executive Function intercepts at the first follow-up visit (T1), and their ECog intercept at the second follow-up visit (T2). Intercepts were estimated using a Bayesian mixed effects regression model (which included a random intercept and random slope term for each measure) run in the brms package (version `r packageVersion("brms")`) [@burknerBrmsPackageBayesian2017; @burknerAdvancedBayesianMultilevel2018] for R (`r R.version.string`) [@rcoreteamLanguageEnvironmentStatistical2025]. These intercepts were Blom-standardized and transformed to ensure each intercept was scaled on a standard normal (M = 0, SD = 1) metric. For the SENAS, we used the Blom-transformed average of the Episodic Memory and Executive Function intercepts as our measure of cognitive functioning. 
+
+The person-specific random intercepts for Union Signature, SENAS Cognition, and ECog are estimated with uncertainty. Mediation analysis typically assumes that the mediators are free from measurement error; violation of this assumption can bias effect size estimates [@coleManifestVariablePath2014]. Therefore, to handle the uncertainty in the estimated intercepts, we randomly sampled 100 draws from the posterior distribution of the Bayesian mixed effects model used to estimate these intercepts. Each draw provides a plausible value for each participant's intercept while preserving the covariance structure among the variables. These 100 plausible values for the intercepts were then used in subsequent mediation analysis; 100 separate mediation models were run and the results pooled using the `brm_multiple` function from the brms package, as described in the next section.
+
+### 2.3.2 Mediation Analysis
+
+Mediation analysis was performed using a fully Bayesian approach that incorporated uncertainty in the estimated intercepts for Union Signature (T0), SENAS Cognition (T1), and ECog (T2). The mediation model was constructed to formalize the path diagram shown in Figure 1. Because the model accounts for baseline values of SENAS Cognition, ECog, and CDR-SB, the scores for these values at later time points can be best interpreted as reflecting change from baseline rather than absolute level of performance. We used all available longitudinal CDR-SB data, with time centered at the third follow-up visit (T3) to estimate the outcome variable of interest (CDR-SB intercept at T3). Although we also included a random slope term in our model to best capture the longitudinal data structure, change in CDR-SB scores over time was not a focus. Because the CDR-SB scale is truncated at a minimum score of 0 and a maximum score of 18, a linear model was not appropriate. Instead, we rescaled the CDR-SB scores to a proportion of the maximum score (i.e., we divided each CDR-SB score by 18) and used Beta regression with a logit link function to estimate all regression paths involving this outcome. Because Beta regression requires scores to be in the (0, 1) interval, scores of exactly 0 were changed to .0001 and scores of exactly 1 were changed to .9999. For the other regressions in the mediation model (i.e., where SENAS Cognition and ECog intercepts were outcome variables), linear models with Gaussian families were used. As mentioned above, the `brm_multiple` function was used to fit the same model in 100 different data sets; each data set contained different plausible values for these intercepts. After fitting the 100 models, the results were then pooled, such that the estimated regression coefficients account for the uncertainty in the intercept estimates. Each model was run with 4 chains; each chain performed 4,000 iterations, 2,000 of which were warmup draws. Modeling was performed using default priors for the parameters, which are uninformative (flat) priors on the population regression coefficients. We manually inspected the chains for convergence and used posterior predictive density plots to ensure that the model-predicted values across multiple posterior draws were capable of matching the empirical data distributions. 
+
+There are four assumptions that underlie causal mediation analysis: (1) no unmeasured confounding between the exposure (Union Signature) and the outcome (CDR-SB); (2) no unmeasured confounding between the exposure and the mediators (SENAS and ECog); (3) no unmeasured confounding between the mediators and the outcome; and (4) no mediator-outcome confounding that is caused by the exposure [@imaiGeneralApproachCausal2010; @1390]. Although the ECog is a mediator in our model, it may also act as a confounder of the association between SENAS and CDR-SB, thus threatening the fourth assumption. However, the inclusion of baseline ECog as a covariate helps to address this potential threat. In addition, the first three assumptions are not strictly met because interval change in Union Signature (i.e., continued neurodegeneration) was not measured; to address this issue, we include covariates (e.g., age, APOE e4 allele status) that may capture variance that would otherwise be explained by continued neurodegeneration.
+
+### 2.3.3 Counterfactual Simulations
+
+After fitting the mediation models, we used a causal mediation approach to quantify effects of interest. This approach relies on generating simulated data from the fitted model under natural and counterfactual conditions. As an example, the total effect of Union Signature on CDR-SB scores can be estimated by simulating expected CDR-SB scores under two conditions. In the first condition, Union Signature takes on a value that is derived from the empirical data (i.e., under conditions where the population mean of Union Signature is set to its empirical value observed in the sample data) and the simulated CDR-SB scores represent plausible values given the model and the naturally occurring population mean value for Union Signature. In the second condition, Union Signature is externally set to a user-chosen value (e.g., representing a comparison of interest, such as a 1-SD change in Union Signature relative to its naturally occurring value) and the simulated CDR-SB scores represent plausible values given the model and the user-chosen population mean value for Union Signature. With a fully Bayesian approach, the two distributions can be manipulated algebraically, allowing for a difference score to be calculated (i.e., counterfactual minus natural) while propagating all modeled sources of uncertainty through to these simulated comparisons.
+
+We performed counterfactual simulations to estimate total effects (the sum of all paths from Union Signature to CDR-SB scores), indirect effects (the paths from Union Signature to CDR-SB scores that are mediated via both SENAS Cognition and ECog intercepts) and direct effects (the path from Union Signature to CDR-SB independent of the mediators). Among the indirect effects, the counterfactual conditions were selected to address three different pathways: (1) the serial Union Signature → SENAS → ECog → CDR-SB mediation pathway, (2) the ECog-independent Union Signature → SENAS → CDR-SB mediation pathway, and (3) the SENAS-independent Union Signature → ECog → CDR-SB mediation pathway. Counterfactual comparisons were generated for three different levels of clinical disease severity, representing typical participants in our cohort with baseline (T0) diagnoses of cognitively normal, MCI, and dementia. Reference values for each group's pre-baseline covariates (age, sex/gender, education, race/ethnicity, and APOE e4 status) and baseline (T0) values of Union Signature, SENAS, ECog, and CDR-SB were set to their respective group means (or modes, for categorical variables). 
+
+### 2.3.3.1 Estimating Reserve Effects via Moderated Mediation
+
+Finally, to understand the moderating role of cognitive and functional reserve in attenuating the total, direct, and indirect effects of Union Signature on CDR-SB scores, we repeated the above counterfactual simulations while also externally manipulating baseline (T0) values of SENAS Cognition (cognitive reserve) and ECog (functional reserve). We defined high cognitive reserve as a baseline (T0) SENAS Cognition score that was 1-SD higher than the sample mean, and low cognitive reserve as a baseline (T0) SENAS Cognition score that was 1-SD lower than the sample mean. Simulating data under these conditions allows us to examine the degree to which the total, direct, and indirect effects differ between one condition where baseline cognition is better than expected (high cognitive reserve) and another condition where baseline cognition is worse than expected (low cognitive reserve), while holding baseline Union Signature/ECog/CDR-SB scores and the pre-baseline covariates constant at their empirical values. The same approach was used to examine the moderating influence of functional reserve on the total, direct, and indirect pathways. For functional reserve simulations, high and low functional reserve were defined using baseline (T0) ECog scores that were 1-SD higher and lower than average, respectively, while holding baseline Union Signature/SENAS/CDR-SB scores and all other pre-baseline covariates constant at their empirical values.
+
+Of note, the counterfactual simulations pertaining to cognitive and functional reserve do not directly address causal mechanisms involving these variables. Instead, they provide insights into how different baseline SENAS and ECog score patterns (representing higher or lower cognition and function than is typical) contribute to heterogeneity in downstream outcomes.
+
+# 3.1 Results
+
+Participant demographics are shown in Table 1. 
+
+# Table 1. Descriptive Statistics
+```{r print table 1, results = 'asis'}
+table1 %>%
+  pandoc.table(split.tables = Inf,
+               row.names = FALSE)
+```
+*Note*. Normal, MCI, and Dementia columns refer to clinical diagnosis at baseline. MCI = mild cognitive impairment. 
+
+The parameter estimates from the joint regression model are shown in Table 2. Before summarizing the results of the full mediation model, we will first describe the effect size estimates pertaining to the first step in the serial mediation pathway; that is, the effect of T0 Union Signature on T2 ECog intercept as mediated by the T1 SENAS Cognition intercept. The results in Table 2 show that, holding other variables constant at their reference values, a 1-SD difference in Union Signature is associated with a `r table2 %>% filter(Term == "VMEFIntT1blom_miUSIntT0blom") %>% pull(Estimate) %>% p3d()`-SD difference in SENAS Cognition. Table 2 also shows that a 1-SD difference in SENAS Cognition is associated with a `r table2 %>% filter(Term == "ECogIntT2blom_miVMEFIntT1blom") %>% pull(Estimate) %>% p3d()`-SD difference in the T2 ECog intercept. Thus, it follows that a `r table2 %>% filter(Term == "VMEFIntT1blom_miUSIntT0blom") %>% pull(Estimate) %>% p3d()`-SD change in SENAS cognition would be expected to cause a (`r table2 %>% filter(Term == "ECogIntT2blom_miVMEFIntT1blom") %>% pull(Estimate) %>% p3d()` $\times$ `r table2 %>% filter(Term == "VMEFIntT1blom_miUSIntT0blom") %>% pull(Estimate) %>% p3d()`) `r table2 %>% filter(Term == "ECogIntT2blom_miVMEFIntT1blom") %>% pull(Estimate) %>% multiply_by(table2 %>% filter(Term == "VMEFIntT1blom_miUSIntT0blom") %>% pull(Estimate)) %>% p3d()`-SD change in ECog scores; this reflects the natural indirect effect of Union Signature on ECog, mediated via SENAS. Compared to the total effect of Union Signature on ECog ($b$ = `r table2 %>% filter(Term == "ECogIntT2blom_miUSIntT0blom") %>% pull(Estimate) %>% p3d()`), `r table2 %>% filter(Term == "ECogIntT2blom_miVMEFIntT1blom") %>% pull(Estimate) %>% multiply_by(table2 %>% filter(Term == "VMEFIntT1blom_miUSIntT0blom") %>% pull(Estimate)) %>% divide_by(table2 %>% filter(Term == "ECogIntT2blom_miUSIntT0blom") %>% pull(Estimate)) %>% multiply_by(100) %>% round(1)`% of the Union Signature effect on ECog is mediated by SENAS Cognition.
+
+# Table 2. Model Parameter Estimates
+```{r print table 2, results = 'asis'}
+table2 %>%
+  pandoc.table(split.tables = Inf,
+               row.names = FALSE)
+```
+
+To summarize the full mediation model with T3 CDR-SB Intercept as the primary outcome, we used the fitted model to simulate data under various scenarios to investigate pathways of interest. Due to the logit link function used to model CDR-SB Intercept @ T3, the effect sizes associated with this outcome are nonlinear on the original CDR-SB metric (range = 0-18). Sample statistics for each clinical syndrome reference condition are shown in Table 1; these may be useful when interpreting direct and indirect effect estimates. For example, the reference cognitively normal condition reflects model-predicted outcomes for a `r p2d(mean_(demog_dat$age[demog_dat$dxbl == "Normal"]))` year-old APOE e4 negative White `r demog_dat$sexF[demog_dat$dxbl == "Normal"] %>% table() %>% data.frame() %>% arrange(desc(Freq)) %>% .[1,1] %>% as.character() %>% tolower()` with `r p2d(mean_(demog_dat$edu[demog_dat$dxbl == "Normal"]))` years of education, and sample mean values at T0 for Union Signature Intercept ($M_{CN}$ = `r p2d(mean_(demog_dat$USIntT0blom[demog_dat$dxbl == "Normal"]))`), SENAS Cognition ($M_{CN}$ = `r p2d(mean_(demog_dat$VMEFT0blom[demog_dat$dxbl == "Normal"]))`), ECog ($M_{CN}$ = `r p2d(mean_(demog_dat$ECogT0blom[demog_dat$dxbl == "Normal"]))`), and CDR-SB ($M_{CN}$ = `r p2d(mean_(demog_dat$CDRSB_T0[demog_dat$dxbl == "Normal"]))`).
+
+
+
+```{r res fig}
+# nat_med_res %>%
+#   select(-ends_with("_Text")) %>%
+#   set_names(c("Effect", "CN_Est", "CN_Low", "CN_High", "MCI_Est", "MCI_Low", "MCI_High", "DEM_Est", "DEM_Low", "DEM_High")) %>%
+#   mutate(Effect = paste0(c("A. ", "B. ", "C. ", "D. ", "E. ", "F. "), Effect)) %>%
+#   pivot_longer(cols = CN_Est:DEM_High,
+#                names_to = c("Ref", "Stat"),
+#                names_sep = "_",
+#                values_to = "value") %>%
+#   pivot_wider(id_cols = c(Effect, Ref),
+#               names_from = Stat,
+#               values_from = value) %>% 
+#   mutate(Ref = fct_inorder(Ref),
+#          Effect = fct_inorder(Effect)) %>%
+#   ggplot(aes(x = Ref, y = Est)) +
+#   geom_point() +
+#   geom_errorbar(aes(ymin = Low,
+#                     ymax = High)) +
+#   facet_wrap(~Effect, scales = "fixed")
+
+
+natEffects <- data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR0$TE,
+                         MCI = test_summary_mci_nat$effect_draws$CR0_FR0$TE,
+                         DEM = test_summary_dem_nat$effect_draws$CR0_FR0$TE,
+                         Effect = "Total Effect") %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR0$NDE,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR0$NDE,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR0$NDE,
+                       Effect = "Natural Direct Effect")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR0$NIE,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR0$NIE,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR0$NIE,
+                       Effect = "Joint Natural Indirect Effect")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR0$NIE_M1,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR0$NIE_M1,
+                       Effect = "Union Signature → SENAS → CDR-SB")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR0$NIE_M2,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M2,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR0$NIE_M2,
+                       Effect = "Union Signature → ECog → CDR-SB")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR0$NIE_M1M2,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1M2,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR0$NIE_M1M2,
+                       Effect = "Union Signature → SENAS → ECog → CDR-SB")) %>%
+  pivot_longer(cols = CN:DEM,
+               names_to = "Reference") %>%
+  mutate(Effect = fct_inorder(Effect),
+         Reference = fct_inorder(Reference))
+# 
+# 
+# ggplot(natEffects, aes(x = value, y = Reference)) +
+#   # stat_dotsinterval(height = 10,
+#   #                   p_limits = c(.025, .975), alpha = .5, expand = FALSE, .width = c(.8, .95), quantiles = 100, show.legend = FALSE) +
+#   # stat_dotsinterval(shape = 21, quantiles = 100, aes(colour = after_stat(level), point_fill = after_stat(level)), .width = c(.84, .95)) +
+#   # stat_halfeye(aes(fill = after_stat(level)), .width = c(.84, .95), position = "dodge") +
+#   stat_slabinterval(scale = 5, 
+#                     slab_colour = "black", 
+#                     slab_linewidth = .33,
+#                     aes(fill = after_stat(level)), 
+#                     .width = c(.84, .95, 1), 
+#                     alpha = .5,
+#                     expand = FALSE) +
+#   stat_dotsinterval(scale = 5, quantiles = 100, side = "bottom") +
+#   facet_wrap(~Effect, scales = "free_x") +
+#   theme_bw() +
+#   ylab("Estimate") +
+#   scale_colour_brewer(na.translate = FALSE) +
+#   scale_fill_brewer(na.translate = FALSE) +
+#   scale_point_fill_discrete(na.translate = FALSE) +
+#   theme(legend.position = "bottom")
+# 
+# 
+# natEffects %>%
+#   ggplot(aes(fill = Reference, color = Reference, x = value)) +
+#   stat_slab(scale = 5, 
+#             slab_colour = "black", 
+#             slab_linewidth = .5,
+#             alpha = .5,
+#             expand = FALSE) +
+#   stat_pointinterval(position = position_dodgejust(width = .05), justification = 0.05) +
+#   labs(
+#     title = "stat_slab() and stat_pointinterval()",
+#     subtitle = "with position_dodgejust() applied to the intervals",
+#     y = NULL
+#   ) +
+#   scale_y_continuous(breaks = NULL) +
+#   facet_wrap(~Effect)
+# 
+# natEffects %>%
+#   ggplot(aes(fill = Effect, y = Effect, x = value)) +
+#   stat_halfeye(scale = 2,
+#                height = 2,
+#                aes(fill = after_stat(level)), 
+#                .width = c(.84, .95),
+#                slab_colour = "black",
+#                slab_linewidth = .5) +
+#   facet_wrap(~Reference, scales = "free", ncol = 1) +
+#   scale_fill_brewer(na.translate = FALSE) +
+#   theme_bw() +
+#   theme(legend.position = "bottom")
+# 
+# natEffects %>%
+#   mutate(Effect = fct_rev(Effect),
+#          Reference = fct_recode(Reference, `Cognitively Normal` = "CN", `Mild Cognitive Impairment` = "MCI", Dementia = "DEM")) %>%
+#   ggplot(aes(fill = Reference, y = Effect, x = value)) +
+#   stat_dotsinterval(quantiles = 500,
+#                     scale = 1,
+#                     # height = 2,
+#                     # aes(fill = after_stat(level)), 
+#                     aes(slab_colour = Reference,
+#                         #point_colour = Reference,
+#                         point_fill = Reference),
+#                     .width = c(.84, .95),
+#                     #slab_colour = "black",
+#                     slab_linewidth = 0,
+#                     show.legend = FALSE) +
+#   facet_wrap(~Reference, scales = "free_y", ncol = 1) +
+#   # scale_fill_brewer(na.translate = FALSE, palette = "Set2") +
+#   # scale_color_brewer(na.translate = FALSE, palette = "Set2") +
+#   theme_bw() +
+#   theme(legend.position = "bottom")
+
+fig2 <- natEffects %>%
+  mutate(Effect = fct_rev(Effect),
+         Reference = fct_recode(Reference, `Cognitively Normal` = "CN", `MCI` = "MCI", Dementia = "DEM")) %>%
+  ggplot(aes(fill = Reference, colour = Reference, y = Effect, x = value)) +
+  stat_dotsinterval(quantiles = 500,
+                    #scale = 1,
+                    height = 3.5,
+                    # aes(fill = after_stat(level)), 
+                    aes(slab_colour = Reference,
+                        point_colour = Reference,
+                        point_fill = Reference),
+                    .width = c(.84, .95),
+                    position = position_dodge(width = .33),
+                    #slab_colour = "black",
+                    slab_linewidth = 0,
+                    interval_color = "black",
+                    interval_alpha = .5,
+                    dotsize = 1,
+                    binwidth = .01) +
+  #facet_wrap(~Reference, scales = "free_y", ncol = 1) +
+  # scale_fill_brewer(na.translate = FALSE, palette = "Set2") +
+  # scale_color_brewer(na.translate = FALSE, palette = "Set2") +
+  theme_bw() +
+  theme(legend.position = "bottom") +
+  xlab("Estimate")
+
+# natEffects %>%
+#   mutate(Effect = fct_rev(Effect)) %>%
+#   ggplot(aes(fill = Reference, colour = Reference, y = Effect, x = value)) +
+#   stat_dotsinterval(quantiles = 100,
+#                     alpha = .5,
+#                     #scale = 1,
+#                     # height = 2,
+#                     # aes(fill = after_stat(level)), 
+#                     .width = c(.84, .95),
+#                     slab_colour = "black",
+#                     slab_linewidth = .5) +
+#   #facet_wrap(~Reference, scales = "free_y", ncol = 1) +
+#   scale_fill_brewer(na.translate = FALSE, palette = "Set2") +
+#   theme_bw() +
+#   theme(legend.position = "bottom")
+
+
+
+```
+
+The results pertaining to the counterfactual simulations of total, direct, and indirect effects are shown in Table 3 and visualized in Figure 2. To estimate the total effect of Union Signature at T0 on CDR-SB at T3, we compared the reference condition (Union Signature intercept at T0 = group means shown in Table 1) to a counterfactual condition where the Union Signature intercept at T0 was one standard deviation below its value in the reference condition. For the cognitively normal reference condition, the total effect of a 1-SD decrease in Union Signature at T0 is expected to produce a `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Total Effect"]` point change in CDR-SB score at T3. This effect increased to `r nat_med_res$MCI[nat_med_res$Effect == "Total Effect"]` CDR-SB points for the reference MCI condition and further increased to `r nat_med_res$Dementia[nat_med_res$Effect == "Total Effect"]` for the reference dementia condition. Thus, the total effect of a 1-SD reduction in Union Signature is much more clinically salient in the MCI condition than the cognitively normal condition ($b_{MCI}-b_{CN}$ = `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$TE - test_summary_cn_nat$effect_draws$CR0_FR0$TE, .5), 3)`, 95% CI [`r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$TE - test_summary_cn_nat$effect_draws$CR0_FR0$TE, .025), 3)`, `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$TE - test_summary_cn_nat$effect_draws$CR0_FR0$TE, .975), 3)`] CDR-SB points), and even more salient in the dementia reference condition compared to MCI ($b_{DEM}-b_{MCI}$ = `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$TE - test_summary_mci_nat$effect_draws$CR0_FR0$TE, .5), 3)`, 95% CI [`r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$TE - test_summary_mci_nat$effect_draws$CR0_FR0$TE, .025), 3)`, `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$TE - test_summary_mci_nat$effect_draws$CR0_FR0$TE, .975), 3)`] CDR-SB points). In other words, considering all direct and indirect pathways together, CDR-SB scores become increasingly sensitive to the effects of neurodegeneration at more "impaired" diagnostic categories.
+
+# Table 3. Total, Direct, and Indirect Effect Estimates from Counterfactual Simulations
+```{r table 3, results = 'asis'}
+nat_med_res %>% select(Effect, ends_with("Tab")) %>%
+        set_names(c("Effect", "CN", "MCI", "Dementia")) %>%
+  pandoc.table(split.tables = Inf,
+               row.names = FALSE)
+
+```
+Note. The Total Effect is the sum of the Natural Direct Effect and the Joint Natural Indirect effect and represents the expected change in T3 CDR-SB scores as a function of a 1-SD change in T0 Union Signature, inclusive of all modeled pathways. The Natural Direct Effect represents the expected change in T3 CDR-SB scores as a function of a 1-SD change in T0 Union Signature, independent of pathways that involve T1 SENAS Cognition and T2 ECog scores. The Joint Natural Indirect Effect represents the expected change in T3 CDR-SB scores as a function of a 1-SD change in T0 Union Signature through pathways that include T1 SENAS Cognition and T2 ECog scores. The Union Signature → SENAS → CDR-SB effect represents the expected change in T3 CDR-SB scores as a function of a 1-SD change in T0 Union Signature through T1 SENAS Cognition, independent of T2 ECog. The Union Signature → ECog → CDR-SB effect represents the expected change in T3 CDR-SB scores as a function of a 1-SD change in T0 Union Signature through T2 ECog scores, independent of T1 SENAS. The Union Signature → SENAS → ECog → CDR-SB effect represents the expected change in T3 CDR-SB scores as a function of a 1-SD change in T0 Union Signature through T1 SENAS and, subsequently, T2 ECog scores. Because of collinearity, the path-specific mediation effects do not sum to the Joint Natural Indirect Effect.
+
+# Figure 2. Posterior Distributions of Total, Direct, and Indirect Effect Estimates from Counterfactual Simulations
+```{r figure 2, fig.width=9, fig.height=12}
+fig2
+```
+*Figure 2. Density plots showing posterior distributions of effect size estimates for total, direct, and path-specific indirect effects linking baseline Union Signature to downstream CDR-SB scores (at T3). Colors represent reference conditions corresponding to typical participants with diagnoses of cognitively normal, MCI, and dementia in the current sample. Thicker black horizontal bars represent the 68% credible interval; thinner black horizontal bars extend to the 95% credible interval. Effect size estimates represent the expected change in T3 CDR-SB scores corresponding to a 1-SD change in T0 Union Signature and are reported on the CDR-SB 0-18 scale.*
+
+The total effect can be decomposed into two orthogonal components: a joint natural indirect effect that transmits the association through the two mediators, and a direct effect that is independent of the mediators. The relative sizes of these effects can help illustrate whether and to what extent the mediators are important for transmitting the association from Union Signature through to clinical disease severity. For the cognitively normal reference condition, the joint natural indirect effect (i.e., the combined influence of all indirect pathways) of a 1-SD decrease in Union Signature Intercept was `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Joint Natural Indirect Effect"]` CDR-SB points. This effect size increased to `r nat_med_res$MCI[nat_med_res$Effect == "Joint Natural Indirect Effect"]` CDR-SB points for the reference MCI condition ($b_{MCI}-b_{CN}$ = `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NIE - test_summary_cn_nat$effect_draws$CR0_FR0$NIE, .5), 3)`, 95% CI [`r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NIE - test_summary_cn_nat$effect_draws$CR0_FR0$NIE, .025), 3)`, `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NIE - test_summary_cn_nat$effect_draws$CR0_FR0$NIE, .975), 3)`]) and further increased to `r nat_med_res$Dementia[nat_med_res$Effect == "Joint Natural Indirect Effect"]` CDR-SB points for the reference dementia condition ($b_{DEM}-b_{MCI}$ = `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NIE - test_summary_mci_nat$effect_draws$CR0_FR0$NIE, .5), 3)`, 95% CI [`r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NIE - test_summary_mci_nat$effect_draws$CR0_FR0$NIE, .025), 3)`, `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NIE - test_summary_mci_nat$effect_draws$CR0_FR0$NIE, .975), 3)`]). Like with the total effects, at more "impaired" diagnostic categories, CDR-SB scores become increasingly sensitive to the indirect effects of neurodegeneration jointly mediated through cognitive ability and everyday functioning.
+
+The natural direct effect represents the strength of association between Union Signature and CDR-SB that is not mediated by cognitive ability (SENAS) or everyday functioning (ECog). For the cognitively normal reference condition, the natural direct effect is estimated to be `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Natural Direct Effect"]` CDR-SB points. For the MCI reference condition, the natural direct effect is estimated to be `r nat_med_res$MCI[nat_med_res$Effect == "Natural Direct Effect"]` CDR-SB points, and for the dementia condition, the natural direct effect is estimated to be `r nat_med_res$Dementia[nat_med_res$Effect == "Natural Direct Effect"]` CDR-SB points. Although the point estimates for the natural direct effects appear to increase as the reference group changes from cognitively normal to MCI ($b_{MCI}-b_{CN}$ = `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NDE - test_summary_cn_nat$effect_draws$CR0_FR0$NDE, .5), 3)`, 95% CI [`r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NDE - test_summary_cn_nat$effect_draws$CR0_FR0$NDE, .025), 3)`, `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NDE - test_summary_cn_nat$effect_draws$CR0_FR0$NDE, .975), 3)`]) to dementia ($b_{DEM}-b_{MCI}$ = `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NDE - test_summary_mci_nat$effect_draws$CR0_FR0$NDE, .5), 3)`, 95% CI [`r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NDE - test_summary_mci_nat$effect_draws$CR0_FR0$NDE, .025), 3)`, `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NDE - test_summary_mci_nat$effect_draws$CR0_FR0$NDE, .975), 3)`]), the uncertainty in these estimates increases as well, such that a null or negative (i.e., in the opposite direction as the observed point estimate) effect size remains possible (`r 100*round(mean(test_summary_cn_nat$effect_draws$CR0_FR0$NDE <= 0), 3)`% posterior probability of a natural direct effect size $\le 0$ for cognitively normal, `r 100*round(mean(test_summary_mci_nat$effect_draws$CR0_FR0$NDE <= 0), 3)`% for MCI, and `r 100*round(mean(test_summary_dem_nat$effect_draws$CR0_FR0$NDE <= 0), 3)`% for dementia; see Figure 2).
+
+Comparing the effect sizes for the joint natural indirect effects to the natural direct effects, we observed somewhat similar effect magnitudes for each reference condition: cognitively normal (indirect = `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Joint Natural Indirect Effect"]` vs. direct = `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Natural Direct Effect"]`), MCI (indirect = `r nat_med_res$MCI[nat_med_res$Effect == "Joint Natural Indirect Effect"]` vs. direct = `r nat_med_res$MCI[nat_med_res$Effect == "Natural Direct Effect"]`), and dementia (indirect = `r nat_med_res$Dementia[nat_med_res$Effect == "Joint Natural Indirect Effect"]` vs. direct = `r nat_med_res$Dementia[nat_med_res$Effect == "Natural Direct Effect"]`). The proportion of the total effects mediated via the indirect pathways was `r p1d(100*median(test_summary_cn_nat$effect_draws$CR0_FR0$PropMedNIE))`% (95% CI [`r p1d(100*quantile(test_summary_cn_nat$effect_draws$CR0_FR0$PropMedNIE, .025))`, `r p1d(100*quantile(test_summary_cn_nat$effect_draws$CR0_FR0$PropMedNIE, .975))`]) for the cognitively normal reference condition, `r p1d(100*median(test_summary_mci_nat$effect_draws$CR0_FR0$PropMedNIE))`% (95% CI [`r p1d(100*quantile(test_summary_mci_nat$effect_draws$CR0_FR0$PropMedNIE, .025))`, `r p1d(100*quantile(test_summary_mci_nat$effect_draws$CR0_FR0$PropMedNIE, .975))`]) for MCI, and `r p1d(100*median(test_summary_dem_nat$effect_draws$CR0_FR0$PropMedNIE))`% (95% CI [`r p1d(100*quantile(test_summary_dem_nat$effect_draws$CR0_FR0$PropMedNIE, .025))`, `r p1d(100*quantile(test_summary_dem_nat$effect_draws$CR0_FR0$PropMedNIE, .975))`]) for dementia, indicating that, for all three reference conditions, roughly half of the total effect of neurodegeneration on CDR-SB scores can be explained by the indirect effects. These proportion mediated results should be interpreted with caution given the wide credible intervals that exceed 100%; the effect size estimates in Table 3 are more trustworthy than these proportions.
+
+To better understand which mediation pathways are the most important for propagating the effects of Union Signature to CDR-SB scores, we further summarized the natural indirect effects for the three different mediation pathways estimated in our model: (1) a serial mediation pathway that operates through both SENAS and ECog, (2) an ECog-independent pathway that operates exclusively through SENAS, and (3) a SENAS-independent pathway that operates exclusively through ECog. Beginning first with the serial Union Signature → SENAS → ECog → CDR-SB mediation pathway, the effect of a 1-SD decrease in Union Signature would be expected to cause a `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Union Signature → SENAS → ECog → CDR-SB"]` point CDR-SB change for the cognitively normal reference condition, a `r nat_med_res$MCI[nat_med_res$Effect == "Union Signature → SENAS → ECog → CDR-SB"]` point CDR-SB change for the MCI reference condition, and a `r nat_med_res$Dementia[nat_med_res$Effect == "Union Signature → SENAS → ECog → CDR-SB"]` point CDR-SB change for the dementia reference condition. Thus, the effect of a 1-SD change in Union Signature on CDR-SB scores appears to become increasingly more dependent upon downstream SENAS and ECog scores as the reference diagnosis changes from cognitively normal to MCI ($b_{MCI}-b_{CN}$ = `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1M2 - test_summary_cn_nat$effect_draws$CR0_FR0$NIE_M1M2, .5), 3)`, 95% CI [`r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1M2 - test_summary_cn_nat$effect_draws$CR0_FR0$NIE_M1M2, .025), 3)`, `r round(quantile(test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1M2 - test_summary_cn_nat$effect_draws$CR0_FR0$NIE_M1M2, .975), 3)`]) to dementia ($b_{DEM}-b_{MCI}$ = `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NIE_M1M2 - test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1M2, .5), 3)`, 95% CI [`r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NIE_M1M2 - test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1M2, .025), 3)`, `r round(quantile(test_summary_dem_nat$effect_draws$CR0_FR0$NIE_M1M2 - test_summary_mci_nat$effect_draws$CR0_FR0$NIE_M1M2, .975), 3)`]).
+
+Next, we report the results of the natural indirect effects through only one mediator, independent of the second mediator. In the Union Signature → SENAS → CDR-SB pathway, we observed that a 1-SD decrease in Union Signature caused a `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Union Signature → SENAS → CDR-SB"]` point CDR-SB change for the cognitively normal reference condition, a `r nat_med_res$MCI[nat_med_res$Effect == "Union Signature → SENAS → CDR-SB"]` point CDR-SB change for the MCI condition, and a `r nat_med_res$Dementia[nat_med_res$Effect == "Union Signature → SENAS → CDR-SB"]` point CDR-SB change for the dementia condition, all of which are negligible effects relative to the CDR-SB's 0-18 scale. In the Union Signature → ECog → CDR-SB pathway, we observed that a 1-SD decrease in Union Signature caused a `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Union Signature → ECog → CDR-SB"]` point CDR-SB change for the cognitively normal reference condition, a `r nat_med_res$MCI[nat_med_res$Effect == "Union Signature → ECog → CDR-SB"]` point CDR-SB change for the MCI condition, and a `r nat_med_res$Dementia[nat_med_res$Effect == "Union Signature → ECog → CDR-SB"]` point CDR-SB change for the dementia condition, which -- for the MCI and dementia reference conditions -- are more clinically salient effect sizes.
+
+Taken together, these indirect effects show that, while the ECog-independent mediating influence of SENAS scores was small and hard to differentiate from 0, the two mediation pathways involving ECog produced larger indirect effects of similar magnitude to one another, and both effects became more pronounced as the reference group changed from cognitively normal (serial mediation $b$ = `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Union Signature → SENAS → ECog → CDR-SB"]`; SENAS-independent mediation $b$ = `r nat_med_res$CognitivelyNormal[nat_med_res$Effect == "Union Signature → ECog → CDR-SB"]`) to MCI (serial mediation $b$ = `r nat_med_res$MCI[nat_med_res$Effect == "Union Signature → SENAS → ECog → CDR-SB"]`; SENAS-independent mediation $b$ = `r nat_med_res$MCI[nat_med_res$Effect == "Union Signature → ECog → CDR-SB"]`) to dementia (serial mediation $b$ = `r nat_med_res$Dementia[nat_med_res$Effect == "Union Signature → SENAS → ECog → CDR-SB"]`; SENAS-independent mediation $b$ = `r nat_med_res$Dementia[nat_med_res$Effect == "Union Signature → ECog → CDR-SB"]`). In other words, the ECog, which measures changes in one's ability to perform cognitively-relevant everyday tasks, was a primary contributor to the indirect effects from Union Signature to CDR. Roughly half of these effects are propagated through SENAS scores, whereas the other half are directly attributable to Union Signature, independent of SENAS scores. 
+
+## 3.1.1 Cognitive Reserve
+
+The effects of baseline (T0) cognitive reserve as a moderator of the direct and indirect paths from Union Signature to CDR-SB were examined by simulating data from the fitted model. Cognitive reserve was simulated to be either high (+1 SD) or low (-1 SD), as described in the Method section. The effect of having high cognitive reserve, relative to the effect of having low cognitive reserve, was estimated for each of the paths described in the previous section (total effect, natural direct effect, joint natural indirect effects, and path-specific indirect effects), summarized in Table 4, and presented graphically in the left panel of Figure 3.
+
+Relative to having low cognitive reserve, having high cognitive reserve was associated with a reduction in the total effect of Union Signature on CDR-SB scores. This attenuation was most pronounced for the reference MCI condition ($CR_{High}-CR_{Low}$ = `r p2d(median(test_summary_mci_nat$effect_draws$CR1_FR0$TE - test_summary_mci_nat$effect_draws$'CR-1_FR0'$TE))` CDR-SB points), followed by dementia ($CR_{High}-CR_{Low}$ = `r p2d(median(test_summary_dem_nat$effect_draws$CR1_FR0$TE - test_summary_dem_nat$effect_draws$'CR-1_FR0'$TE))` CDR-SB points) and then by cognitively normal ($CR_{High}-CR_{Low}$ = `r p2d(median(test_summary_cn_nat$effect_draws$CR1_FR0$TE - test_summary_cn_nat$effect_draws$'CR-1_FR0'$TE))` CDR-SB points). As seen by the 95% credible intervals (Table 4 and Figure 3), there is directional uncertainty in the moderating influence of high vs. low cognitive reserve on the total effect. This uncertainty in the total effect estimates appears to arise from uncertainty estimating moderation of the natural direct effects. Given this uncertainty, there is only weak evidence to suggest that high vs. low cognitive reserve was associated with a larger attenuation of the natural direct effects in the dementia ($P[b_{Dem} < b_{CN}]$ = `r p2d(mean((test_summary_dem_nat$effect_draws$CR1_FR0$NDE - test_summary_dem_nat$effect_draws$'CR-1_FR0'$NDE) < (test_summary_cn_nat$effect_draws$CR1_FR0$NDE - test_summary_cn_nat$effect_draws$'CR-1_FR0'$NDE)))`) and MCI ($P[b_{MCI} < b_{CN}]$ = `r p2d(mean((test_summary_mci_nat$effect_draws$CR1_FR0$NDE - test_summary_mci_nat$effect_draws$'CR-1_FR0'$NDE) < (test_summary_cn_nat$effect_draws$CR1_FR0$NDE - test_summary_cn_nat$effect_draws$'CR-1_FR0'$NDE)))`) reference conditions compared to the cognitively normal reference condition. On the other hand, the indirect effects were estimated with greater precision and, for most indirect effects, greater directional certainty. For the indirect effects, two salient findings emerged. First, the ECog-independent mediation pathway (Union Signature → SENAS → CDR-SB) was minimally influenced by high vs. low cognitive reserve, but the other indirect pathways were more strongly influenced by cognitive reserve. Second, the ability of cognitive reserve to attenuate associations between Union Signature and downstream CDR-SB scores via indirect pathways appeared most salient for the reference MCI condition and least salient for the reference cognitively normal condition. The remainder of this paragraph will focus on the joint natural indirect effects (i.e., all combined mediation pathways), but results for specific indirect effects can be seen in Table 4 and Figure 3. When comparing the reference conditions directly, there was a `r p1d(100*mean((test_summary_mci_nat$effect_draws$CR1_FR0$NIE - test_summary_mci_nat$effect_draws$'CR-1_FR0'$NIE) - (test_summary_dem_nat$effect_draws$CR1_FR0$NIE - test_summary_dem_nat$effect_draws$'CR-1_FR0'$NIE) >= 0))`% posterior probability that the joint natural indirect effect was more strongly attenuated by high vs. low cognitive reserve in the MCI reference compared to the dementia reference (i.e., in the opposite direction from the observed point estimate), suggesting a high degree of uncertainty about whether the protective effect of cognitive reserve via mediation pathways truly differs between MCI and dementia reference conditions. On the other hand, the posterior probabilities were only `r p1d(100*mean((test_summary_dem_nat$effect_draws$CR1_FR0$NIE - test_summary_dem_nat$effect_draws$'CR-1_FR0'$NIE) - (test_summary_cn_nat$effect_draws$CR1_FR0$NIE - test_summary_cn_nat$effect_draws$'CR-1_FR0'$NIE) >= 0))`% and `r p1d(100*mean((test_summary_mci_nat$effect_draws$CR1_FR0$NIE - test_summary_mci_nat$effect_draws$'CR-1_FR0'$NIE) - (test_summary_cn_nat$effect_draws$CR1_FR0$NIE - test_summary_cn_nat$effect_draws$'CR-1_FR0'$NIE) >= 0))`% that the joint natural indirect effect was more strongly attenuated by high vs. low cognitive reserve when comparing the cognitively normal condition to the dementia and MCI conditions, respectively (i.e., in the opposite directions from the observed point estimate). Therefore, the results indicate a high probability that cognitive reserve attenuated the association between gray matter thickness and downstream clinical disease severity via indirect effects to a much higher degree in the reference MCI condition compared to the cognitively normal condition.
+
+### Table 4. Moderation of Direct and Indirect Effects: Difference in Effect Estimates between High (+1 SD) and Low (-1 SD) Cognitive Reserve
+```{r cr table, results = 'asis'}
+cr_est %>%
+  mutate(across(where(is.numeric), \(x) round(x, 3)),
+         CN_Tab = paste0(CognitivelyNormal, " [", CNLow, ", ", CNHi, "]"),
+         MCI_Tab = paste0(MCI, " [", MCILow, ", ", MCIHi, "]"),
+         DEM_Tab = paste0(Dementia, " [", DementiaLow, ", ", DementiaHi, "]")) %>% 
+  select(Effect, ends_with("Tab")) %>%
+  set_names(c("Effect", "CN", "MCI", "Dementia")) %>%
+  pandoc.table(split.tables = Inf,
+               row.names = FALSE)
+```
+Note. Results show the degree to which the effect of a 1-SD change in T0 Union Signature on T3 CDR-SB scores depends on high (+1 SD) versus low (-1 SD) baseline cognitive reserve. For effect estimates whose 95% credible interval does not contain 0, there is a posterior probability of > 95%, given the model and the data, that the population effect is in the same direction as the observed effect.
+
+### Figure 3. 
+```{r cr fig, fig.width=9, fig.height=12}
+# ggplot(cr_est_long %>%   
+#          mutate(Effect = paste0(c("A. ", "B. ", "C. ", "D. ", "E. ", "F. "), Effect)), 
+#        aes(x = Reference, y = Median)) +
+#   geom_point() +
+#   geom_errorbar(aes(ymin = Low95, ymax = Hi95)) +
+#   facet_wrap(~Effect) +
+#   geom_hline(yintercept = 0, lty = 2, colour = "red")
+
+
+cr1Effects <- data.frame(CN = test_summary_cn_nat$effect_draws$CR1_FR0$TE - test_summary_cn_nat$effect_draws$`CR-1_FR0`$TE,
+                         MCI = test_summary_mci_nat$effect_draws$CR1_FR0$TE - test_summary_mci_nat$effect_draws$`CR-1_FR0`$TE,
+                         DEM = test_summary_dem_nat$effect_draws$CR1_FR0$TE - test_summary_dem_nat$effect_draws$`CR-1_FR0`$TE,
+                         Effect = "Total Effect") %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR1_FR0$NDE - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NDE,
+                       MCI = test_summary_mci_nat$effect_draws$CR1_FR0$NDE - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NDE,
+                       DEM = test_summary_dem_nat$effect_draws$CR1_FR0$NDE - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NDE,
+                       Effect = "Natural Direct Effect")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR1_FR0$NIE - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE,
+                       MCI = test_summary_mci_nat$effect_draws$CR1_FR0$NIE - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE,
+                       DEM = test_summary_dem_nat$effect_draws$CR1_FR0$NIE - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE,
+                       Effect = "Joint Natural Indirect Effect")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR1_FR0$NIE_M1 - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE_M1,
+                       MCI = test_summary_mci_nat$effect_draws$CR1_FR0$NIE_M1 - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE_M1,
+                       DEM = test_summary_dem_nat$effect_draws$CR1_FR0$NIE_M1 - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE_M1,
+                       Effect = "Union Signature → SENAS → CDR-SB")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR1_FR0$NIE_M2 - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE_M2,
+                       MCI = test_summary_mci_nat$effect_draws$CR1_FR0$NIE_M2 - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE_M2,
+                       DEM = test_summary_dem_nat$effect_draws$CR1_FR0$NIE_M2 - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE_M2,
+                       Effect = "Union Signature → ECog → CDR-SB")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR1_FR0$NIE_M1M2 - test_summary_cn_nat$effect_draws$`CR-1_FR0`$NIE_M1M2,
+                       MCI = test_summary_mci_nat$effect_draws$CR1_FR0$NIE_M1M2 - test_summary_mci_nat$effect_draws$`CR-1_FR0`$NIE_M1M2,
+                       DEM = test_summary_dem_nat$effect_draws$CR1_FR0$NIE_M1M2 - test_summary_dem_nat$effect_draws$`CR-1_FR0`$NIE_M1M2,
+                       Effect = "Union Signature → SENAS → ECog → CDR-SB")) %>%
+  pivot_longer(cols = CN:DEM,
+               names_to = "Reference") %>%
+  mutate(Effect = fct_inorder(Effect),
+         Reference = fct_inorder(Reference),
+         Type = "Cognitive Reserve")
+
+fr1Effects <- data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR1$TE - test_summary_cn_nat$effect_draws$`CR0_FR-1`$TE,
+                         MCI = test_summary_mci_nat$effect_draws$CR0_FR1$TE - test_summary_mci_nat$effect_draws$`CR0_FR-1`$TE,
+                         DEM = test_summary_dem_nat$effect_draws$CR0_FR1$TE - test_summary_dem_nat$effect_draws$`CR0_FR-1`$TE,
+                         Effect = "Total Effect") %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR1$NDE - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NDE,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR1$NDE - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NDE,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR1$NDE - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NDE,
+                       Effect = "Natural Direct Effect")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR1$NIE - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR1$NIE - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR1$NIE - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE,
+                       Effect = "Joint Natural Indirect Effect")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR1$NIE_M1 - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE_M1,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR1$NIE_M1 - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE_M1,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR1$NIE_M1 - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE_M1,
+                       Effect = "Union Signature → SENAS → CDR-SB")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR1$NIE_M2 - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE_M2,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR1$NIE_M2 - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE_M2,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR1$NIE_M2 - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE_M2,
+                       Effect = "Union Signature → ECog → CDR-SB")) %>%
+  bind_rows(data.frame(CN = test_summary_cn_nat$effect_draws$CR0_FR1$NIE_M1M2 - test_summary_cn_nat$effect_draws$`CR0_FR-1`$NIE_M1M2,
+                       MCI = test_summary_mci_nat$effect_draws$CR0_FR1$NIE_M1M2 - test_summary_mci_nat$effect_draws$`CR0_FR-1`$NIE_M1M2,
+                       DEM = test_summary_dem_nat$effect_draws$CR0_FR1$NIE_M1M2 - test_summary_dem_nat$effect_draws$`CR0_FR-1`$NIE_M1M2,
+                       Effect = "Union Signature → SENAS → ECog → CDR-SB")) %>%
+  pivot_longer(cols = CN:DEM,
+               names_to = "Reference") %>%
+  mutate(Effect = fct_inorder(Effect),
+         Reference = fct_inorder(Reference),
+         Type = "Functional Reserve")
+
+
+
+# cr1Effects %>%
+#   mutate(Effect = fct_rev(Effect),
+#          Reference = fct_recode(Reference, `Cognitively Normal` = "CN", `Mild Cognitive Impairment` = "MCI", Dementia = "DEM")) %>%
+#   ggplot(aes(fill = Reference, colour = Reference, y = Effect, x = value)) +
+#   stat_dotsinterval(quantiles = 500,
+#                     #scale = 1,
+#                     height = 3.5,
+#                     # aes(fill = after_stat(level)), 
+#                     aes(slab_colour = Reference,
+#                         point_colour = Reference,
+#                         point_fill = Reference),
+#                     .width = c(.84, .95),
+#                     position = position_dodge(width = .33),
+#                     #slab_colour = "black",
+#                     slab_linewidth = 0,
+#                     interval_color = "black",
+#                     interval_alpha = .5) +
+#   #facet_wrap(~Reference, scales = "free_y", ncol = 1) +
+#   # scale_fill_brewer(na.translate = FALSE, palette = "Set2") +
+#   # scale_color_brewer(na.translate = FALSE, palette = "Set2") +
+#   theme_bw() +
+#   theme(legend.position = "bottom") +
+#   xlab("Difference in Estimate between High (+1) and Low (-1) Cognitive Reserve")
+
+cr1Effects %>%
+  bind_rows(fr1Effects) %>%
+  mutate(Effect = fct_rev(Effect),
+         Reference = fct_recode(Reference, `Cognitively Normal` = "CN", `Mild Cognitive Impairment` = "MCI", Dementia = "DEM")) %>%
+  ggplot(aes(fill = Reference, colour = Reference, y = Effect, x = value)) +
+  facet_wrap(~Type) +
+  stat_dotsinterval(quantiles = 100,
+                    #scale = 3,
+                    height = 3.5,
+                    # aes(fill = after_stat(level)), 
+                    aes(slab_colour = Reference,
+                        point_colour = Reference,
+                        point_fill = Reference),
+                    .width = c(.84, .95),
+                    position = position_dodge(width = .33),
+                    #slab_colour = "black",
+                    slab_linewidth = 0,
+                    interval_color = "black",
+                    interval_alpha = .5,
+                    dotsize = 1,
+                    binwidth = .03) +
+  # scale_fill_brewer(na.translate = FALSE, palette = "Set2") +
+  # scale_color_brewer(na.translate = FALSE, palette = "Set2") +
+  theme_bw() +
+  theme(legend.position = "bottom") +
+  xlab("Difference in Estimate between High (+1 SD) and Low (-1 SD) Reserve")
+
+```
+*Figure 3. Posterior distributions of the differences in total, direct, and indirect effects between high (+1 SD) and low (−1 SD) reserve are shown for cognitive reserve (left panel) and functional reserve (right panel), across three cognitive status reference groups: cognitively normal (red), MCI (green), and dementia (blue). Differences reflect counterfactual contrasts in which reserve is set to high versus low levels, capturing the degree to which cognitive or functional reserve modifies the influence of baseline Union Signature on downstream CDR-SB through cognitive performance (SENAS) and/or everyday cognition (ECog). Values to the left of zero indicate attenuated effects at higher reserve levels. Thicker black horizontal bars represent the 68% credible interval; thinner black horizontal bars extend to the 95% credible interval. All effect size estimates are reported on the CDR-SB 0-18 scale.*
+
+
+## 3.1.2 Functional Reserve
+
+Finally, the effects of baseline functional reserve as a moderator of the direct and indirect paths from Union Signature to CDR-SB were also examined by simulating data from the fitted model. Like cognitive reserve, functional reserve was simulated to have values that were either high (+1 SD) or low (-1 SD). The effect of having high vs. low functional reserve was estimated for each of the paths described in the previous section (total effect, natural direct effect, joint natural indirect effects, and path-specific indirect effects), summarized in Table 5, and presented graphically in the right panel of Figure 3. 
+
+Similar to the effects of having high cognitive reserve, having high vs. low functional reserve was associated with an attenuation of the total effect of baseline Union Signature on downstream CDR-SB scores. The degree of attenuation (i.e., the protective effect of functional reserve) was least pronounced in the cognitively normal reference condition ($FR_{High}-FR_{Low}$ = `r p2d(fr_est$CognitivelyNormal[fr_est$Effect == "Total Effect"])` CDR-SB points) compared to MCI ($FR_{High}-FR_{Low}$ = `r p2d(fr_est$MCI[fr_est$Effect == "Total Effect"])`) and dementia ($FR_{High}-FR_{Low}$ = `r p2d(fr_est$Dementia[fr_est$Effect == "Total Effect"])`). Like with the cognitive reserve results, there was directional uncertainty in the moderating influence of high vs. low functional reserve on the total effects; this uncertainty in the total effect moderation estimates appears to arise from uncertainty estimating the natural direct effects (see Table 5 and the right panel of Figure 3). Given this uncertainty, there is only moderate evidence to suggest that high vs. low functional reserve was associated with more pronounced attenuation of the natural direct effects in the dementia ($P[b_{Dem} < b_{CN}]$ = `r p2d(mean((test_summary_dem_nat$effect_draws$CR0_FR1$NDE - test_summary_dem_nat$effect_draws$'CR0_FR-1'$NDE) < (test_summary_cn_nat$effect_draws$CR0_FR1$NDE - test_summary_cn_nat$effect_draws$'CR0_FR-1'$NDE)))`) and MCI ($P[b_{MCI} < b_{CN}]$ = `r p2d(mean((test_summary_mci_nat$effect_draws$CR0_FR1$NDE - test_summary_mci_nat$effect_draws$'CR0_FR-1'$NDE) < (test_summary_cn_nat$effect_draws$CR0_FR1$NDE - test_summary_cn_nat$effect_draws$'CR0_FR-1'$NDE)))`) reference conditions compared to the cognitively normal reference condition. Other similarities with the cognitive reserve results are (1) the greater precision in estimating the indirect effects compared to the direct effects, (2) the negligible degree to which high vs. low functional reserve moderated any effects of Union Signature on CDR-SB scores in the cognitively normal reference condition, and (3) the lack of salient moderation by functional reserve of indirect effects via the ECog-independent mediation pathway (Union Signature → SENAS → CDR-SB). The functional reserve results differed from the cognitive reserve results when comparing the degree to which functional reserve attenuated the indirect effect sizes among the MCI and dementia reference conditions. Whereas high vs. low cognitive reserve's largest moderating influence was on the indirect effects in the MCI condition, high vs. low functional reserve moderated the indirect effects most markedly in the dementia condition. When comparing the reference conditions directly, there was a `r p1d(100*mean((test_summary_dem_nat$effect_draws$CR0_FR1$NIE - test_summary_dem_nat$effect_draws$'CR0_FR-1'$NIE) - (test_summary_mci_nat$effect_draws$CR0_FR1$NIE - test_summary_mci_nat$effect_draws$'CR0_FR-1'$NIE) >= 0))`% posterior probability that the joint natural indirect effect was more strongly attenuated by high vs. low functional reserve in the MCI reference compared to the dementia reference (i.e., in the opposite direction from the observed point estimate), suggesting some uncertainty about whether this effect truly differs between dementia and MCI. On the other hand, the posterior probabilities were only `r p1d(100*mean((test_summary_mci_nat$effect_draws$CR0_FR1$NIE - test_summary_mci_nat$effect_draws$'CR0_FR-1'$NIE) - (test_summary_cn_nat$effect_draws$CR0_FR1$NIE - test_summary_cn_nat$effect_draws$'CR0_FR-1'$NIE) >= 0))`% and `r p1d(100*mean((test_summary_dem_nat$effect_draws$CR0_FR1$NIE - test_summary_dem_nat$effect_draws$'CR0_FR-1'$NIE) - (test_summary_cn_nat$effect_draws$CR0_FR1$NIE - test_summary_cn_nat$effect_draws$'CR0_FR-1'$NIE) >= 0))`% that the joint natural indirect effect was more strongly attenuated by high vs. low cognitive reserve in the cognitively normal vs. MCI and cognitively normal vs. dementia reference conditions, respectively (i.e., in the opposite directions from the observed point estimate). Therefore, the results show with high probability that functional reserve works to attenuate the association between gray matter thickness and downstream clinical disease severity via indirect effects to a much higher degree in the dementia and MCI reference conditions compared to the cognitively normal reference condition.
+
+### Table 5. Moderation of Direct and Indirect Effects: Difference in Effect Estimates between High (+1 SD) and Low (-1 SD) Functional Reserve
+```{r fr table, results = 'asis'}
+fr_est %>%
+  mutate(across(where(is.numeric), \(x) round(x, 3)),
+         CN_Tab = paste0(CognitivelyNormal, " [", CNLow, ", ", CNHi, "]"),
+         MCI_Tab = paste0(MCI, " [", MCILow, ", ", MCIHi, "]"),
+         DEM_Tab = paste0(Dementia, " [", DementiaLow, ", ", DementiaHi, "]")) %>% 
+  select(Effect, ends_with("Tab")) %>%
+  set_names(c("Effect", "CN", "MCI", "Dementia")) %>%
+  pandoc.table(split.tables = Inf,
+               row.names = FALSE)
+```
+
+
+```{r fr fig, fig.width=10}
+# ggplot(fr_est_long %>%   
+#          mutate(Effect = paste0(c("A. ", "B. ", "C. ", "D. ", "E. ", "F. "), Effect)), 
+#        aes(x = Reference, y = Median)) +
+#   geom_point() +
+#   geom_errorbar(aes(ymin = Low95, ymax = Hi95)) +
+#   facet_wrap(~Effect) +
+#   geom_hline(yintercept = 0, lty = 2, colour = "red")
+
+
+
+
+# 
+# fr1Effects %>%
+#   mutate(Effect = fct_rev(Effect),
+#          Reference = fct_recode(Reference, `Cognitively Normal` = "CN", `Mild Cognitive Impairment` = "MCI", Dementia = "DEM")) %>%
+#   ggplot(aes(fill = Reference, colour = Reference, y = Effect, x = value)) +
+#   stat_dotsinterval(quantiles = 500,
+#                     #scale = 5,
+#                     height = 5,
+#                     # aes(fill = after_stat(level)), 
+#                     aes(slab_colour = Reference,
+#                         point_colour = Reference,
+#                         point_fill = Reference),
+#                     .width = c(.84, .95),
+#                     position = position_dodge(width = .33),
+#                     #slab_colour = "black",
+#                     slab_linewidth = 0,
+#                     interval_color = "black",
+#                     interval_alpha = .5) +
+#   #facet_wrap(~Reference, scales = "free_y", ncol = 1) +
+#   # scale_fill_brewer(na.translate = FALSE, palette = "Set2") +
+#   # scale_color_brewer(na.translate = FALSE, palette = "Set2") +
+#   theme_bw() +
+#   theme(legend.position = "bottom") +
+#   xlab("Difference in Estimate between High (+1) and Low (-1) Functional Reserve")
+
+```
+
+# 4. Discussion
+
+## (*word limit: 1500; currently around 2340*)
+
+Dementia is most often caused by neurodegeneration that leads to progressively worsening cognitive and, consequently, functional impairment. clinical disease severity can therefore be quantified as the combined impact of cognitive and functional impairment on one's ability to live independently and perform instrumental and basic activities of daily living without assistance [@morrisClinicalDementiaRating1993]. Although this conceptualization of dementia and clinical disease severity is commonly encountered in the scientific literature and has been codified in diagnostic criteria [@mckhannDiagnosisDementiaDue2011a], statistical modeling of these pathways from neurodegeneration to clinical disease severity, mediated by cognitive and functional decline, is uncommon. Furthermore, while it has been well established that cognitive reserve and -- to a lesser extent -- functional reserve can attenuate the impact of neurodegeneration on clinical disease manifestations, the mechanisms underlying these forms of resilience have been less frequently studied. Therefore, the current study sought to estimate the magnitude of effects through both direct and indirect pathways by which neurodegeneration influences clinical disease severity over time (with mediation hypothesized to occur via changes in cognitive ability and everyday functioning), and to determine whether and to what extent these direct and indirect pathways are moderated by the protective effects of cognitive and functional reserve.
+
+The current results support four primary conclusions, which will be discussed below: First, roughly 50% of the association between baseline gray matter thickness and downstream clinical disease severity was mediated via changes in cognitive ability and everyday functioning. Second, consistent evidence was found for the mediating role of everyday functional changes in this pathway, whereas changes in objective cognitive performance appeared to play a relatively smaller role in explaining downstream clinical disease severity. Third, the total and indirect effect sizes varied across the cognitively normal, MCI, and dementia reference conditions. Finally, both cognitive and functional reserve attenuated associations between neurodegeneration and clinical disease severity, but the degree of moderation was dependent upon the reference condition and the specific mediation pathway.
+
+By including baseline measures of cognitive performance, everyday cognition, and clinical disease severity as covariates, the mediators and outcome can be interpreted as reflecting change in their respective traits relative to a previous level. Consequently, the current results provide evidence that cognitive change (as measured by the SENAS) and everyday functional change (as measured by the ECog) both mediate the effects of baseline neurodegeneration on change in clinical disease severity over three waves of follow-up. Consistent with common models of dementia progression in late life, neurodegeneration was predictive of subsequent cognitive decline, which was, in turn, predictive of decline in everyday functioning [@jackTrackingPathophysiologicalProcesses2013]. The indirect pathway from Union Signature → SENAS → ECog explained approximately 40% of the variance in Union Signature's total effect on ECog scores; this finding indicates that cognitive decline is an important predictor of subsequent functional decline. However, when examining the pathways from neurodegeneration to clinical disease severity, the effect size corresponding to the ECog-independent mediation pathway (Union Signature → SENAS → CDR-SB) was relatively small and difficult to differentiate from zero. This pattern could indicate that change in cognitive ability, while an important contributor to everyday functioning, may not fully capture the mechanisms by which neurodegeneration influences downstream clinical disease severity. On the other hand, such a pattern could also reflect (nearly) full mediation of the Union Signature → SENAS → CDR-SB pathway by ECog; the current design cannot distinguish between these two possibilities.
+
+In contrast to objective cognitive performance, changes in one's ability to perform cognitively-relevant everyday activities played a more salient role in mediating the association between neurodegeneration and clinical disease severity. Both the SENAS-independent mediation pathway (Union Signature → ECog → CDR-SB) and the full serial mediation pathway (Union Signature → SENAS → ECog → CDR-SB) made important contributions to the indirect effects. Consistent with established literature, impairment in everyday activities is closely linked with clinical disease severity [@galaskoInventoryAssessActivities1997; @barberger-gateauFunctionalImpairmentInstrumental1999]. Whereas measurement of objective cognitive performance tends to focus on circumscribed abilities in controlled, distraction-free settings, everyday functioning by definition occurs in unstructured environments and is likely influenced by other variables beyond cognitive ability per se (e.g., psychological and environmental variables), and thus may more closely align with the constructs captured by global clinical severity measures such as the CDR-SB. As such, the ECog is likely capturing a key element in the pathway from neurodegeneration to functional disability.
+
+A more nuanced understanding of the indirect effects can be seen when comparing the serial and parallel mediation pathways. The full serial mediation pathway (Union Signature → SENAS → ECog → CDR-SB) produced clinically relevant effect sizes in the MCI and dementia reference conditions, with slightly larger effects in the dementia reference compared to the MCI reference. Such a pattern indicates that clinical disease severity may become increasingly more dependent on cognition and everyday functioning in more advanced stages of neurodegeneration. In contrast, earlier in the disease course, individuals are able to exhibit preserved functional status despite the presence of cognitive decline, which is the clinical profile that the diagnosis of MCI was designed to capture [@petersenMildCognitiveImpairment1999]. However, it should also be noted that the SENAS-independent pathway (Union Signature → ECog → CDR-SB) yielded indirect effects that were almost identical to the full serial mediation effect estimates; this pattern suggests that everyday functioning can be influenced by neurodegeneration via mechanisms that are not fully captured by cognition. This likely means that other variables (e.g., sensory or physical functioning), which could be influenced by neurodegeneration, act to mediate Union Signature effects on ECog scores independent of objective cognitive performance.
+
+Although the focus of this study was on mediation, the findings pertaining to the direct effects may be informative as well. When comparing point estimates (see Table 3), both direct and indirect effects had similar effect sizes; however, the direct effects were estimated with much greater uncertainty, and this uncertainty increased as the reference conditions changed from cognitively normal to MCI to dementia. One possible explanation for this high degree of uncertainty is there may be other unmeasured factors (e.g., depression, compensatory strategies, physical or sensory limitations) that mediate the association between neurodegeneration and clinical disease severity. Future studies may build on the current model to incorporate additional variables of interest, such as these additional mediators.
+
+Simulating data under scenarios representing high vs. low cognitive and functional reserve provided insight about individual differences in the clinical manifestations of neurodegeneration. Both types of resilience helped attenuate the total effect of Union Signature on CDR-SB scores in ways that depended on the reference covariates. For example, the ability of cognitive reserve to act as a buffer against the detrimental effects of neurodegeneration on clinical disease severity achieved the highest point estimate in the reference MCI condition and a comparably sized, although slightly lower, estimate in the dementia reference condition. On the other hand, the results clearly indicate that cognitive reserve did not confer increased resilience to neurodegeneration in the cognitively normal reference condition, a finding that has been previously reported in the literature using the Alzheimer's Disease Neuroimaging Initiative cohort [@mckenzieCognitiveReservePredicts2020; @mckenzieTauAmyloidBiomarkers2023d]. Similarly, the moderating effects of functional reserve were not consistent across all three diagnostic reference conditions. Exhibiting subtle differences compared to cognitive reserve, the protective effects of functional reserve -- when mediated via the hypothesized indirect effects -- was strongest in the reference dementia condition, sizable in the reference MCI condition, and essentially absent in the cognitively normal condition. Taken together, these findings suggest that cognitive and functional reserve may have windows during the course of disease progression where they are most effective in attenuating the negative impacts of neurodegeneration on clinical disease severity through mechanisms involving both cognitive ability and everyday functional capacity. In other words, cognitive and functional reserve may be dependent on one's ability to notice and compensate (cognitively or functionally) for cognitive decline. An area of future research may be to determine whether incident subjective cognitive decline is predictive of cognitive/functional reserve, and how changes to insight (i.e., anosognosia) are associated with changes to resilience.
+
+Although the literature on cognitive reserve has been well-developed, the same is not true for functional reserve. Cognitive reserve is typically conceptualized as being governed by lifespan cognitive enrichment (e.g., more education, higher occupational functioning, increased involvement in cognitively stimulating recreational activities) and may exert its protective effects via increased neural efficiency and capacity [@jagustLifespanBrainActivity2011; @barulliEfficiencyCapacityCompensation2013; @mckenzieResidualReserveIndex2022b]. On the other hand, the limited body of literature on functional reserve has identified both physical functioning and apathy as potential contributors [@kraalFunctionalReserveResidual2021]. Because both types of reserve were shown in this joint model to independently buffer against the maladaptive indirect effects of neurodegeneration, these results highlight that resilience in the context of aging and dementia is likely multifactorial in nature. Overall, the current results indicate that both types of resilience can play a role in attenuating the effects of neurodegeneration on clinical disease severity and should be considered in models of dementia progression.
+
+The use of a fully Bayesian approach to jointly model all hypothesized associations simultaneously is an important strength of the current study. The model relates temporally distinct measures of gray matter thickness, cognitive performance, everyday cognition, and clinical disease severity to one another while accounting for baseline values of each outcome as well as pre-baseline demographic and genetic information. In theory, this model could be used to make person-specific predictions for downstream SENAS, ECog, and CDR-SB scores given a person's individual characteristics at baseline. Such predictions, which align with field-wise aspirations related to precision medicine [@berkowitzPrecisionMedicineAlzheimers2018; @hampelAlzheimerPrecisionMedicine2019], would be probabilistic in nature and would account for all sources of uncertainty embedded in the model, thus generating a plausible range of possible outcomes conditional on the model and the data presented here. However, additional validation steps would likely be necessary for clinical implementation and generalizability. In addition to this potential clinical impact, the value of the model itself is not limited to the current study. Model features such as jointly-estimated mediation pathways, nonlinear associations with CDR-SB, and the ability for the model to generate simulated data with full preservation of posterior uncertainty under user-specified counterfactual scenarios means that it could be used to support other research questions not addressed here. Examples of other research questions that could be addressed using this model include whether and to what extent the mediation pathways differ across groups defined by sex/gender, race, or ethnicity. Similarly, future research could elaborate upon this model by incorporating additional mediation pathways (e.g., depression, compensatory strategies, sensory impairment) and/or different Alzheimer's disease biomarkers (e.g., amyloid and tau).
+
+Despite the strengths of this study, there are also limitations. For instance, causal mediation assumes that there is no unmeasured confounding between the exposure (Union Signature), mediators (SENAS and ECog), and the outcome (CDR-SB). Unmeasured brain change during the period of follow-up is the most salient threat to this assumption, which, if not met, may influence the indirect effect estimates. However, it is challenging to address this assumption in observational studies that rely on MRI for measuring brain change, which is both burdensome to participants and costly to acquire. Methodological and analytic steps taken to promote robustness against violations of this assumption include the temporal ordering of relevant variables and the statistical adjustment for baseline covariates (e.g., demographics, APOE e4 genotype) that may help account for shared variance between neurodegeneration and clinical disease progression. Nevertheless, future work may wish to use sensitivity analysis to assess the robustness of the results to differences in residual covariance among the mediators and outcome, which could be pursued using latent variable methods [@lohUnmeasuredMediatoroutcomeConfounding2024]. Other limitations are as follows. The results comparing reference conditions may have been influenced by constraints imposed by the data and our modeling strategy. For instance, because the CDR-SB is bounded within the 0 to 18 range, scores were rescaled to the (0, 1) range and modeled with a logit link function. Therefore, effect size differences across the three reference conditions may be partially influenced by these methodological factors rather than fully attributable to the disease process being modeled. It should also be noted that the data pertaining to the reference conditions represent model-predicted values for three chosen covariate profiles (i.e., representing the most typical examples of cognitively normal, MCI, and dementia diagnoses in our sample) and are not expected to generalize to all individuals in these diagnostic groups. However, our model does support simulations using other covariate values and could be used to make comparisons among other covariate profiles that were not pursued here. This caveat notwithstanding, the current results appear to align with other findings suggesting that healthy brains may be more resilient to neurodegeneration than brains with more advanced disease [@bocanceaDeterminantsCognitiveBrain2023]. Finally, the current model did not include all variables capable of influencing cognitive aging trajectories. For instance, early- and midlife exposures capable of influencing neurodegeneration and cognition, such as cardiovascular risk factors, cognitive engagement, physical activity, and socioeconomic status, were not included here. Incorporating these exposures in future research can further clarify how associations are transmitted from neurodegeneration to clinical clinical disease severity and better understand how such exposures influence late-life reserve and resilience to cognitive and functional decline.
+
+In conclusion, the current study shows that the association between neurodegeneration and clinical clinical disease severity is sequentially mediated by declines in cognitive and, subsequently, everyday functioning ability, with the latter mediator having a particularly salient role. Based on counterfactual simulations of hypothetical reference conditions representing the typical profiles corresponding to diagnoses of cognitively normal, MCI, and dementia observed in our sample, the results show that CDR-SB scores are more responsive to changes in gray matter thickness at more "impaired" diagnostic categories. We also found that cognitive and functional reserve served to buffer against the effect of neurodegeneration on clinical disease severity, primarily through their ability to attenuate indirect effects involving everyday cognition, but only in MCI and dementia reference conditions. These results highlight the value of comprehensively modeling brain biomarkers, cognition, everyday functioning, clinical disease severity, cognitive reserve, and functional reserve together in the same model for the purpose of understanding pathways of association and protective effects relevant to Alzheimer's disease and other causes of dementia.
+
+# References

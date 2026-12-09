@@ -1,0 +1,1021 @@
+---
+title: "Pathways: results summary"
+date: "`r format(Sys.Date(), '%d %B %Y')`"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    toc_depth: 2
+    code_folding: hide
+    df_print: kable
+params:
+  refresh_digests: false   # TRUE re-reads the fitted models (slow) instead of the cached digest
+---
+
+```{r setup, include = FALSE}
+# Save this file in the project root (next to Analysis/, Data/ and src/) and
+# knit from there: every path below is relative to that folder.
+#
+# Nothing is refitted. The report reads the files the pipeline saved:
+#   Data/dat_adrc.Rds
+#   Analysis/full_data_first_imputation.Rds
+#   Analysis/selection_tables.Rds
+#   Analysis/med_A.rds, med_B.rds, med_Bx.rds            (fitted models)
+#   Analysis/med_A_1.rds, med_B_1.rds, med_AonB_1.rds    (single-dataset fits)
+#   Analysis/med_summary_{A,B,Bx}_us_{CN,MCI,Dementia}.Rds (mediation results)
+#   Analysis/us_profile_results.Rds                      (profiles and checks)
+#   Analysis/bx_us_results.Rds                           (Model Bx comparison)
+#   Analysis/med_Bc.rds, Analysis/ceiling_comparison.Rds (ECog ceiling check)
+#   Analysis/med_A05_1.rds                               (A formula, scanned 2005+)
+#
+# The fitted models are large. The first knit reads each one once, keeps only
+# the convergence numbers and coefficients, and caches them in
+# Analysis/model_digests.Rds (Model Bc: Analysis/model_digest_Bc.Rds). Later
+# knits use the cache unless params$refresh_digests is TRUE.
+
+knitr::opts_chunk$set(echo = TRUE, message = FALSE, warning = FALSE,
+                      fig.width = 9, fig.height = 5.5, dpi = 150)
+
+library(brms); library(posterior); library(dplyr); library(tidyr)
+library(purrr); library(tibble); library(ggplot2); library(forcats)
+library(knitr)
+
+source("src/helper.R")     # rhat_by_dataset()
+
+fmt  <- function(m, lo, hi, d = 2)
+  sprintf(paste0("%.", d, "f [%.", d, "f, %.", d, "f]"), m, lo, hi)
+have <- function(f) file.exists(f)
+`%||%` <- function(a, b) if (is.null(a)) b else a
+
+stage_lab <- c(Normal = "CN", MCI = "MCI", Dementia = "Dementia")
+stages    <- c("CN", "MCI", "Dementia")
+# Reference profiles are levels of brain health: the mean Union Signature of
+# each diagnostic group. Columns are labelled accordingly.
+lvl_lab   <- c(CN = "CN-level brain", MCI = "MCI-level brain",
+               Dementia = "Dementia-level brain")
+relabel   <- function(x) { names(x)[names(x) %in% names(lvl_lab)] <-
+                             lvl_lab[names(x)[names(x) %in% names(lvl_lab)]]; x }
+```
+
+# What this report covers
+
+Effects are CDR-SB points for cortical thickness 1 SD lower, evaluated at
+three levels of brain health: the mean Union Signature of the cognitively
+normal, MCI and dementia groups. At each level, demographics are typical for
+that brain health and reserve is average for it. Diagnosis is not used to
+define the reference person, because diagnosis is partly an outcome of
+reserve.
+
+- **Model A** estimates the pathways and cognitive reserve. It does not need a
+  baseline ECog, so it has the largest sample.
+- **Model B** estimates cognitive and functional reserve in the same people. It
+  needs an observed ECog at the scan visit.
+- **Model Bx** is the sensitivity analysis: baseline ECog is taken from the
+  measurement model's trajectory, which brings in people whose ECog starts
+  after the scan.
+- **Model Bc** is the ECog ceiling check: Model B refitted without the people
+  whose baseline ECog is at the best possible score.
+
+Models B, Bx and Bc use two-step selection weights that include diagnostic
+stage, and reserve cells in which raising cognitive reserve also raises the
+baseline ECog that counts as average functional reserve (see "Reserve cell
+definitions").
+
+The stage-one measurement model is not summarised here; its file is very large
+and its checks are in the pipeline script (PART 2).
+
+# Sample
+
+```{r load-data}
+dat_adrc <- readRDS("Data/dat_adrc.Rds")
+d1       <- readRDS("Analysis/full_data_first_imputation.Rds")
+persons1 <- d1 %>% filter(is_prow)
+
+flow <- dat_adrc %>%
+  distinct(id, us_pos, n_after, eligible, spacing_excluded) %>%
+  summarise(`ADRC participants`                 = n(),
+            `No MRI`                            = sum(is.na(us_pos)),
+            `MRI, fewer than 3 later visits`    = sum(!is.na(us_pos) & n_after < 3),
+            `Anchor interval over the limit`    = sum(spacing_excluded),
+            `Eligible`                          = sum(eligible)) %>%
+  mutate(`Model A` = sum(persons1$is_prow_A),
+         `Model B` = sum(persons1$is_prow_B)) %>%
+  pivot_longer(everything(), names_to = "Group", values_to = "People")
+
+kable(flow, caption = "Sample flow")
+```
+
+## People by diagnosis at the scan
+
+Descriptive only; the reference profiles are defined by brain health, not
+diagnosis (see "Reference profiles").
+
+```{r stage-counts}
+stage_counts <- persons1 %>%
+  filter(!is.na(dxmri1)) %>%
+  mutate(Stage = factor(stage_lab[as.character(dxmri1)], levels = stages)) %>%
+  group_by(Stage) %>%
+  summarise(`All with person-level values` = n(),
+            `Model A` = sum(is_prow_A),
+            `Model B` = sum(is_prow_B), .groups = "drop")
+
+n_of <- function(model, stage) stage_counts[[model]][stage_counts$Stage == stage]
+
+kable(stage_counts, caption = "People by diagnosis at the scan in each model's sample")
+```
+
+## Participant characteristics
+
+Values at the scan visit (T0), by diagnosis at the scan. Continuous values are
+mean (SD), except CDR-SB and ECog, which are skewed and shown as median (IQR).
+ECog is in its original direction here (1 = no difficulty, 4 = most).
+
+```{r demographics, results = "asis"}
+library(gtsummary)
+
+scan_rows <- dat_adrc %>%
+  filter(T0 == 0) %>%
+  distinct(id, .keep_all = TRUE) %>%
+  transmute(id,
+            age_scan  = aget89_bl + time,   # time = years since first visit
+            female, education, race, e4,
+            cdrsb     = cdrsum,
+            ecog,
+            vrmem, exec, sem,
+            thickness = unsig_fsc_st)
+
+follow_up <- dat_adrc %>%
+  filter(!is.na(T3)) %>%
+  group_by(id) %>%
+  summarise(n_visits     = n(),
+            followup_yrs = max(time) - min(time),
+            scan_to_T3   = -first(T3[T0 == 0]), .groups = "drop")
+
+demo <- persons1 %>%
+  select(id, dxmri1, is_prow_A, is_prow_B) %>%
+  left_join(scan_rows, by = "id") %>%
+  left_join(follow_up, by = "id") %>%
+  mutate(Stage = factor(stage_lab[as.character(dxmri1)], levels = stages),
+         Sex   = factor(female, 0:1, c("Male", "Female")),
+         e4    = factor(e4, 0:1, c("Non-carrier", "Carrier")))
+
+demo_table <- function(d) {
+  d %>%
+    select(Stage, age_scan, Sex, education, race, e4, cdrsb, ecog,
+           vrmem, exec, sem, thickness, n_visits, followup_yrs, scan_to_T3) %>%
+    tbl_summary(
+      by = Stage,
+      label = list(age_scan     ~ "Age at scan, years",
+                   education    ~ "Education, years",
+                   race         ~ "Race/ethnicity",
+                   e4           ~ "APOE ε4",
+                   cdrsb        ~ "CDR-SB",
+                   ecog         ~ "ECog (1–4)",
+                   vrmem        ~ "Verbal memory (SENAS)",
+                   exec         ~ "Executive function (SENAS)",
+                   sem          ~ "Semantic memory (SENAS)",
+                   thickness    ~ "Cortical thickness signature (z)",
+                   n_visits     ~ "Visits",
+                   followup_yrs ~ "Follow-up, years",
+                   scan_to_T3   ~ "Scan to CDR anchor (T3), years"),
+      type      = list(n_visits ~ "continuous"),
+      statistic = list(all_continuous() ~ "{mean} ({sd})",
+                       c(cdrsb, ecog)   ~ "{median} ({p25}, {p75})",
+                       all_categorical() ~ "{n} ({p}%)"),
+      digits       = all_continuous() ~ 1,
+      missing_text = "Missing") %>%
+    add_overall(last = FALSE) %>%
+    bold_labels()
+}
+
+tab_A <- demo_table(filter(demo, is_prow_A))
+tab_B <- demo_table(filter(demo, is_prow_B))
+
+tab_A %>% modify_caption("**Model A (cognitive reserve)**")
+tab_B %>% modify_caption("**Model B (functional reserve; baseline ECog required)**")
+```
+
+## Time between anchors
+
+```{r intervals}
+intervals <- dat_adrc %>%
+  filter(!is.na(T3)) %>%
+  group_by(id) %>%
+  summarise(`Scan to T1 (cognition)`  = -first(T1[T0 == 0]),
+            `T1 to T2 (ECog)`         =  first(T1[T2 == 0]),
+            `T2 to T3 (CDR)`          =  first(T2[T3 == 0]),
+            `Scan to T3`              = -first(T3[T0 == 0]), .groups = "drop") %>%
+  pivot_longer(-id, names_to = "Interval", values_to = "yrs") %>%
+  mutate(Interval = fct_inorder(Interval)) %>%
+  group_by(Interval) %>%
+  summarise(Median = median(yrs, na.rm = TRUE),
+            Q25    = quantile(yrs, .25, na.rm = TRUE),
+            Q75    = quantile(yrs, .75, na.rm = TRUE),
+            Min    = min(yrs, na.rm = TRUE),
+            Max    = max(yrs, na.rm = TRUE), .groups = "drop")
+
+kable(intervals, digits = 2, caption = "Years between anchor visits")
+```
+
+# Selection
+
+## Who is in the cohort at all
+
+```{r selection-layers}
+if (have("Analysis/selection_tables.Rds")) {
+  sel <- readRDS("Analysis/selection_tables.Rds")
+  print(kable(sel$layer1, digits = 2,
+              caption = "All participants, by whether they have an MRI"))
+  print(kable(sel$layer2, digits = 2,
+              caption = "Participants with 4 or more visits, by whether they have an MRI"))
+} else cat("Analysis/selection_tables.Rds not found.")
+```
+
+The first table is selection on staying in the study, which weighting cannot
+undo. The second isolates MRI selection among people who did stay.
+
+## Selection weights
+
+```{r weights}
+w_sum <- function(w) tibble(People = length(w), Min = min(w), Median = median(w),
+                            Max = max(w),
+                            `Effective n` = sum(w)^2 / sum(w^2))
+
+bind_rows(`Model A` = w_sum(persons1$wA[persons1$is_prow_A]),
+          `Model B` = w_sum(persons1$wB[persons1$is_prow_B]), .id = "Model") %>%
+  kable(digits = 2, caption = "Selection weights (scaled to mean 1), weighted to the eligible MRI cohort. Model B: two-step weights including stage")
+```
+
+The balance tables against the target are printed by `src/selection-weights.R`
+and are not saved to a file, so they are not reproduced here.
+
+## Who has a baseline ECog
+
+*Typed in from console checks on the December 2026 data; not computed here.*
+
+- **Era.** Almost no one scanned before 2005 has a baseline ECog (0–7% per
+  year); from 2005 on, 50–80% do. The remaining 20–35% most plausibly had no
+  informant (not yet verified).
+- **Stage.** After scan year, MCI and dementia participants were somewhat
+  less likely to have a baseline ECog (odds ratios 0.71 [0.39, 1.30] and
+  0.31 [0.09, 1.15]). Model B's weights are therefore built in two steps,
+  with stage at the second: the weighted share impaired is 0.279 against a
+  target of 0.285 (0.232 unweighted, 0.263 with one-step weights), at an
+  effective n of 188 versus 191.
+- **What the weights cannot fix.** The cognition paths differ between
+  Model B's sample and Model A's (next section's table). This is not era and
+  not stage, so it reflects who has a baseline ECog within the same years.
+
+# Models
+
+```{r digests}
+digest_file <- "Analysis/model_digests.Rds"
+
+digest_one <- function(path, flag) {
+  if (!have(path)) return(NULL)
+  fit <- readRDS(path)
+  rh  <- rhat_by_dataset(fit)
+  np  <- nuts_params(fit)
+  out <- list(
+    fixef    = fixef(fit),
+    conv     = tibble(`Max R-hat (per dataset)` = max(rh, na.rm = TRUE),
+                      `% pairs over 1.01`       = 100 * mean(rh > 1.01, na.rm = TRUE),
+                      `Divergent transitions`   = sum(np$Value[np$Parameter == "divergent__"])),
+    people   = fit$data %>% filter(.data[[flag]]) %>% distinct(id),
+    n_draws  = ndraws(fit))
+  rm(fit); gc()
+  out
+}
+
+if (have(digest_file) && !params$refresh_digests) {
+  digests <- readRDS(digest_file)
+} else {
+  digests <- list(A  = digest_one("Analysis/med_A.rds",  "is_prow_A"),
+                  B  = digest_one("Analysis/med_B.rds",  "is_prow_B"),
+                  Bx = digest_one("Analysis/med_Bx.rds", "is_prow_Bx"))
+  saveRDS(digests, digest_file)
+}
+digests <- compact(digests)
+```
+
+## Convergence
+
+Convergence is assessed separately in each of the 100 plausible-value
+datasets, because the pooled R-hat mixes chains fitted to different data.
+
+```{r convergence}
+imap_dfr(digests, \(d, m) bind_cols(Model = m, People = nrow(d$people), d$conv)) %>%
+  kable(digits = 3, caption = "Convergence by model")
+```
+
+## Path coefficients
+
+Mediators and the exposure are on a standard-normal (Blom) scale; CDR
+coefficients are log-odds. Higher is better for thickness, cognition and
+everyday function (ECog is reversed), so negative CDR coefficients mean lower
+severity.
+
+```{r coef-paths}
+key_paths <- c(
+  VMEFIntT1blom_USIntT0blom   = "Thickness → cognition",
+  ECogIntT2blom_USIntT0blom   = "Thickness → everyday function",
+  ECogIntT2blom_VMEFIntT1blom = "Cognition → everyday function",
+  cdr36_VMEFIntT1blom         = "Cognition → CDR",
+  cdr36_ECogIntT2blom         = "Everyday function → CDR",
+  cdr36_USIntT0blom           = "Thickness → CDR (direct)")
+
+coef_col <- function(d, rows) {
+  fe <- d$fixef
+  fe <- fe[intersect(rows, rownames(fe)), , drop = FALSE]
+  tibble(term = rownames(fe), est = fmt(fe[, "Estimate"], fe[, "Q2.5"], fe[, "Q97.5"]))
+}
+
+coef_table <- function(rows, labels = NULL) {
+  tb <- imap(digests, \(d, m) coef_col(d, rows) %>% rename(!!paste("Model", m) := est)) %>%
+    reduce(full_join, by = "term")
+  tb <- tb[order(match(tb$term, rows)), ]
+  if (!is.null(labels)) tb$term <- labels[tb$term]
+  rename(tb, Term = term)
+}
+
+kable(coef_table(names(key_paths), key_paths),
+      caption = "Main paths: estimate [95% interval]")
+```
+
+## Reserve interactions
+
+These are the terms that would show reserve changing the strength of a path.
+A blank cell means the term is not in that model.
+
+```{r coef-interactions}
+all_terms <- unique(unlist(map(digests, \(d) rownames(d$fixef))))
+int_terms <- sort(grep(":", all_terms, value = TRUE))
+
+kable(coef_table(int_terms) %>% mutate(across(-Term, \(x) replace_na(x, ""))),
+      caption = "Thickness × baseline reserve interactions: estimate [95% interval]")
+```
+
+## Is the A-versus-B difference the sample or the specification?
+
+Fits to one plausible-value dataset. The first three use Model A's formula on
+different samples; the last two use the same sample with baseline ECog added.
+The "scanned 2005+" column restricts Model A's sample to people scanned after
+the ECog entered the protocol: if it looked like the B sample, the gap would
+be about era. It looks like Model A's, so the gap is about who has a baseline
+ECog within the same years.
+
+```{r decomposition}
+single <- c(`A formula, A sample` = "Analysis/med_A_1.rds",
+            `A formula, A sample scanned 2005+` = "Analysis/med_A05_1.rds",
+            `A formula, B sample` = "Analysis/med_AonB_1.rds",
+            `B formula, B sample` = "Analysis/med_B_1.rds")
+single <- single[have(single) | names(single) != "A formula, A sample scanned 2005+"]
+shared <- c("VMEFIntT1blom_USIntT0blom", "cdr36_USIntT0blom",
+            "cdr36_VMEFIntT1blom", "cdr36_ECogIntT2blom")
+
+if (all(have(single))) {
+  imap(single, \(f, nm) {
+    fe <- fixef(readRDS(f))[shared, , drop = FALSE]
+    tibble(term = shared,
+           !!nm := sprintf("%.3f (%.3f)", fe[, "Estimate"], fe[, "Est.Error"]))
+  }) %>%
+    reduce(full_join, by = "term") %>%
+    mutate(term = key_paths[term]) %>% rename(Path = term) %>%
+    kable(caption = "Shared paths: estimate (SD), one dataset")
+} else cat("One or more single-dataset fits not found; section skipped.")
+```
+
+# Mediation results
+
+```{r load-sums}
+read_sum <- function(label) {
+  f <- sprintf("Analysis/med_summary_%s.Rds", label)
+  if (have(f)) readRDS(f) else NULL
+}
+sums <- map(c(A = "A", B = "B", Bx = "Bx"), \(m)
+  compact(map(c(CN = "CN", MCI = "MCI", Dementia = "Dementia"),
+              \(l) read_sum(paste0(m, "_us_", l)))))
+sums <- keep(sums, \(s) length(s) > 0)
+
+# Which reserve-cell definition each model's saved summaries used
+cell_def <- imap_dfr(sums, \(sl, m) tibble(Model = m,
+                                           `fr_on_cr (beta)` = sl[[1]]$fr_on_cr %||% 0))
+
+eff_labels <- c(TE       = "Total effect",
+                NDE      = "Direct effect",
+                NIE      = "Indirect effect (all paths)",
+                NIE_M2   = "  via everyday function only",
+                NIE_M1   = "  via cognition only",
+                NIE_M1M2 = "  via cognition → everyday function")
+
+# Effects at average reserve, one column per level of brain health
+path_table <- function(sl) {
+  imap_dfr(sl, \(s, ref) s$med_results %>%
+             filter(CR == 0, FR == 0, Effect %in% names(eff_labels)) %>%
+             transmute(Stage = ref, Effect, val = fmt(Median, Low95, Hi95))) %>%
+    pivot_wider(names_from = Stage, values_from = val) %>%
+    arrange(match(Effect, names(eff_labels))) %>%
+    mutate(Effect = eff_labels[Effect]) %>%
+    relabel()
+}
+
+# Difference between two summaries or two cells, taken draw by draw. Valid
+# because every reference profile for a model used the same posterior draws.
+draw_q <- function(d) tibble(Median = median(d),
+                             Low95  = unname(quantile(d, .025)),
+                             Hi95   = unname(quantile(d, .975)),
+                             `P(< 0)` = mean(d < 0))
+get_draws <- function(s, cell, effect) s$effect_draws[[cell]][[effect]]
+
+stage_diff <- function(sl, hi, lo, effect = "TE", cell = "CR0_FR0") {
+  if (!all(c(hi, lo) %in% names(sl))) return(NULL)
+  bind_cols(Contrast = paste(hi, "minus", lo), Effect = eff_labels[[effect]],
+            draw_q(get_draws(sl[[hi]], cell, effect) - get_draws(sl[[lo]], cell, effect)))
+}
+
+reserve_table <- function(sl, stages_use, effects = c("TE", "NDE", "NIE")) {
+  cells <- list(Cognitive  = c("CR1_FR0", "CR-1_FR0"),
+                Functional = c("CR0_FR1", "CR0_FR-1"))
+  expand_grid(Reserve = names(cells), Effect = effects,
+              Stage = intersect(stages_use, names(sl))) %>%
+    mutate(res = pmap(list(Reserve, Effect, Stage), \(k, e, r) {
+      hi <- get_draws(sl[[r]], cells[[k]][1], e)
+      lo <- get_draws(sl[[r]], cells[[k]][2], e)
+      if (is.null(hi) || is.null(lo)) return(NULL)
+      draw_q(hi - lo)
+    })) %>%
+    filter(!map_lgl(res, is.null)) %>%
+    unnest(res) %>%
+    mutate(Effect = trimws(eff_labels[Effect]))
+}
+```
+
+## Reserve cell definitions
+
+Functional reserve is everyday function relative to what brain health,
+demographics and cognition predict. So when cognitive reserve is raised by
+1 SD, the baseline ECog that counts as average functional reserve rises by
+beta, the slope of baseline ECog on baseline cognition. A value of 0 means
+the older definition, in which raising cognition held baseline ECog fixed
+(high cognitive reserve with low functional reserve). Model A has no baseline
+ECog term and does not need beta. Functional-reserve contrasts (cognitive
+reserve held at 0) are the same under either definition.
+
+```{r cell-defs}
+kable(cell_def, digits = 3, caption = "Beta used for the reserve cells in each model's saved summaries")
+```
+
+## Reference profiles
+
+Each profile sets the Union Signature to the mean of one diagnostic group,
+demographics to what is typical for that brain health, and baseline
+cognition, ECog and CDR to what that brain health predicts, so reserve is
+average at every level. Diagnosis is used only to choose the three Union
+Signature values. Within each level, high and low reserve share the same
+baseline CDR, which makes the reserve contrasts conservative.
+
+```{r us-check, include = FALSE}
+us_file <- "Analysis/us_profile_results.Rds"
+has_us  <- have(us_file)
+if (has_us) us <- readRDS(us_file)
+```
+
+`r if (!has_us) "Analysis/us_profile_results.Rds was not found, so the profile tables are missing."`
+
+```{r us-profiles, eval = has_us}
+kable(us$profiles, digits = 2, caption = "Reference profiles (sex and APOE e4 are expected proportions)")
+kable(us$check, caption = "Support and extrapolation: people within 0.5 SD of each level, and whether any cell falls outside the observed data (want all FALSE)")
+us$beta %>% summarise(`beta (mean)` = mean(beta), `beta (range over datasets)` =
+                        sprintf("%.3f to %.3f", min(beta), max(beta))) %>%
+  kable(digits = 3, caption = "Beta for Model B's reserve cells")
+```
+
+## Pathways (Model A)
+
+```{r paths-A}
+if ("A" %in% names(sums)) {
+  kable(path_table(sums$A),
+        caption = "Model A: CDR-SB change for 1 SD lower cortical thickness at average reserve, median [95% interval]")
+} else cat("Model A mediation summaries not found.")
+```
+
+```{r level-contrast-A}
+if ("A" %in% names(sums) && length(sums$A) == 3) {
+  bind_rows(stage_diff(sums$A, "MCI", "CN", "TE"),
+            stage_diff(sums$A, "Dementia", "MCI", "TE"),
+            stage_diff(sums$A, "MCI", "CN", "NIE"),
+            stage_diff(sums$A, "Dementia", "MCI", "NIE")) %>%
+    mutate(Contrast = sub("Dementia minus MCI", "Dementia-level minus MCI-level brain",
+                      sub("MCI minus CN", "MCI-level minus CN-level brain", Contrast))) %>%
+    kable(digits = 2, caption = "Model A: differences between levels of brain health")
+}
+```
+
+```{r fig-paths-A, fig.height = 4.5}
+if ("A" %in% names(sums)) {
+  imap_dfr(sums$A, \(s, ref) s$med_results %>%
+             filter(CR == 0, FR == 0, Effect %in% c("TE", "NDE", "NIE")) %>%
+             mutate(Level = ref)) %>%
+    mutate(Level  = factor(lvl_lab[Level], levels = lvl_lab),
+           Effect = factor(trimws(eff_labels[Effect]),
+                           levels = trimws(eff_labels[c("TE", "NDE", "NIE")]))) %>%
+    ggplot(aes(Level, Median, ymin = Low95, ymax = Hi95, colour = Effect)) +
+    geom_hline(yintercept = 0, linetype = 2, colour = "grey60") +
+    geom_pointrange(position = position_dodge(width = 0.5)) +
+    labs(y = "CDR-SB change per 1 SD lower thickness", x = NULL, colour = NULL,
+         title = "Model A: total, direct and indirect effects by level of brain health") +
+    theme_bw() + theme(legend.position = "bottom")
+}
+```
+
+## Pathways (Model B)
+
+Same reference profiles as Model A, but a different sample (people with a
+baseline ECog), whose cognition paths are weaker; see "Who has a baseline
+ECog". Differences from Model A are not effects of adding baseline ECog.
+
+```{r paths-B}
+if ("B" %in% names(sums)) {
+  kable(path_table(sums$B),
+        caption = "Model B: CDR-SB change for 1 SD lower cortical thickness at average reserve, median [95% interval]")
+} else cat("Model B mediation summaries not found.")
+```
+
+## Reserve contrasts by pathway
+
+Each cell is the high-minus-low reserve difference (+1 SD versus −1 SD) in
+the effect of a 1 SD thinner cortex on CDR-SB (median), with the posterior
+probability that it is protective (negative) in parentheses. The three
+pathway rows sum to the indirect row.
+
+```{r pp-tables}
+pp_table <- function(sums, hi, lo) {
+  rows <- c(TE       = "US -> CDR-SB (total effect)",
+            NIE      = "US -> CDR-SB (indirect effect, all paths)",
+            NIE_M1   = "US -> Cog -> CDR-SB",
+            NIE_M2   = "US -> ECog -> CDR-SB",
+            NIE_M1M2 = "US -> Cog -> ECog -> CDR-SB",
+            NDE      = "US -> CDR-SB (direct effect)")
+  pct <- function(p) ifelse(p > 0.995, ">99%", ifelse(p < 0.005, "<1%", sprintf("%.1f%%", 100 * p)))
+  out <- sapply(sums, \(s) sapply(names(rows), \(e) {
+    d <- s$effect_draws[[hi]][[e]] - s$effect_draws[[lo]][[e]]
+    sprintf("%.2f (%s)", median(d), pct(mean(d < 0)))
+  }))
+  rownames(out) <- rows
+  colnames(out) <- lvl_lab[colnames(out)]
+  out
+}
+
+if ("A" %in% names(sums))
+  kable(pp_table(sums$A, "CR1_FR0", "CR-1_FR0"),
+        caption = "Cognitive reserve (Model A): high minus low, median (probability protective)")
+if ("B" %in% names(sums)) {
+  print(kable(pp_table(sums$B, "CR0_FR1", "CR0_FR-1"),
+        caption = "Functional reserve (Model B): high minus low, median (probability protective)"))
+}
+```
+
+```{r fig-reserve-B, fig.height = 6}
+if ("B" %in% names(sums)) {
+  grid_B <- imap_dfr(sums$B, \(s, ref) s$med_results %>% mutate(Level = ref)) %>%
+    filter(Effect %in% c("TE", "NDE", "NIE"))
+
+  grid_B %>% filter(CR == 0) %>% mutate(Reserve = "Functional", Shift = FR) %>%
+    mutate(Level  = factor(lvl_lab[Level], levels = lvl_lab),
+           Effect = factor(trimws(eff_labels[Effect]),
+                           levels = trimws(eff_labels[c("TE", "NDE", "NIE")]))) %>%
+    ggplot(aes(Shift, Median, colour = Reserve, fill = Reserve)) +
+    geom_hline(yintercept = 0, linetype = 2, colour = "grey60") +
+    geom_ribbon(aes(ymin = Low95, ymax = Hi95), alpha = 0.15, colour = NA) +
+    geom_line() + geom_point() +
+    facet_grid(Level ~ Effect, scales = "free_y") +
+    scale_x_continuous(breaks = c(-1, 0, 1), labels = c("−1 SD", "Average", "+1 SD")) +
+    labs(x = "Baseline reserve", y = "CDR-SB change per 1 SD lower thickness",
+         colour = NULL, fill = NULL,
+         title = "Model B: effects of atrophy across levels of baseline functional reserve") +
+    theme_bw() + theme(legend.position = "bottom")
+}
+```
+
+# Sensitivity: modelled baseline ECog (Model Bx)
+
+```{r bx-check, include = FALSE}
+has_bx <- "Bx" %in% names(sums) && "Bx" %in% names(digests)
+```
+
+`r if (!has_bx) "Model Bx results were not found, so this section is empty."`
+
+```{r bx-counts, eval = has_bx}
+bx_counts <- digests$Bx$people %>%
+  left_join(persons1 %>% select(id, dxmri1), by = "id") %>%
+  filter(!is.na(dxmri1)) %>%
+  mutate(Stage = factor(stage_lab[as.character(dxmri1)], levels = stages)) %>%
+  count(Stage, name = "Model Bx")
+
+stage_counts %>% select(Stage, `Model B`) %>%
+  left_join(bx_counts, by = "Stage") %>%
+  kable(caption = "People by stage: observed baseline ECog (B) versus modelled (Bx)")
+```
+
+```{r bx-paths, eval = has_bx}
+kable(path_table(sums$Bx),
+      caption = "Model Bx: CDR-SB change for 1 SD lower cortical thickness at average reserve, median [95% interval]")
+```
+
+```{r bx-reserve, eval = has_bx}
+if (have("Analysis/bx_us_results.Rds")) {
+  bx <- readRDS("Analysis/bx_us_results.Rds")
+  bx$comparison %>%
+    filter(Reserve == "Functional", Effect %in% c("TE", "NDE", "NIE")) %>%
+    mutate(val = fmt(Median, Low95, Hi95),
+           Effect = trimws(eff_labels[Effect]),
+           Level = factor(lvl_lab[Level], levels = lvl_lab)) %>%
+    select(Reserve, Effect, Level, Model, val) %>%
+    pivot_wider(names_from = Model, values_from = val) %>%
+    arrange(Reserve, Effect, Level) %>%
+    kable(caption = "Reserve contrasts (high minus low) at the same levels of brain health: primary versus sensitivity analysis, median [95% interval]")
+} else cat("Analysis/bx_us_results.Rds not found.")
+```
+
+# Sensitivity: ECog ceiling (Model Bc)
+
+The question is whether the functional-reserve result is a measurement
+artefact. If the ECog cannot register early decline in people who start at its
+best possible score, their mediated path would look weaker and the rest would
+be counted as direct. Removing those people should then shrink the result.
+
+Model Bc is Model B with the same formula, priors and selection model, fitted
+without people at the baseline ECog ceiling. Two limits: removing the top of
+the distribution makes "high functional reserve" a lower level than in Model B,
+and the check concerns the baseline ceiling only (the T2 ECog mediator already
+comes from the censored measurement model).
+
+```{r bc-digest}
+bc_digest_file <- "Analysis/model_digest_Bc.Rds"
+if (have(bc_digest_file) && !params$refresh_digests) {
+  dig_Bc <- readRDS(bc_digest_file)
+} else {
+  dig_Bc <- digest_one("Analysis/med_Bc.rds", "is_prow_Bc")
+  if (!is.null(dig_Bc)) saveRDS(dig_Bc, bc_digest_file)
+}
+has_bc <- !is.null(dig_Bc)
+```
+
+`r if (!has_bc) "Analysis/med_Bc.rds was not found, so this section is empty."`
+
+```{r bc-counts, eval = has_bc}
+bc_counts <- dig_Bc$people %>%
+  left_join(persons1 %>% select(id, dxmri1), by = "id") %>%
+  filter(!is.na(dxmri1)) %>%
+  mutate(Stage = factor(stage_lab[as.character(dxmri1)], levels = stages)) %>%
+  count(Stage, name = "Model Bc")
+
+stage_counts %>% select(Stage, `Model B`) %>%
+  left_join(bc_counts, by = "Stage") %>%
+  mutate(`Removed (at ceiling)` = `Model B` - coalesce(`Model Bc`, 0L)) %>%
+  kable(caption = "People by stage: Model B versus Model B without the ECog ceiling")
+
+bind_cols(Model = "Bc", People = nrow(dig_Bc$people), dig_Bc$conv) %>%
+  kable(digits = 3, caption = "Model Bc convergence")
+```
+
+```{r bc-coefs, eval = has_bc}
+key_c <- c(`cdr36_USIntT0blom:ECogT0blom`         = "Thickness × baseline ECog → CDR",
+           `ECogIntT2blom_USIntT0blom:ECogT0blom` = "Thickness × baseline ECog → everyday function",
+           `VMEFIntT1blom_USIntT0blom:ECogT0blom` = "Thickness × baseline ECog → cognition",
+           cdr36_USIntT0blom                      = "Thickness → CDR (direct)",
+           ECogIntT2blom_USIntT0blom              = "Thickness → everyday function",
+           ECogIntT2blom_ECogT0blom               = "Baseline ECog → everyday function",
+           cdr36_VMEFIntT1blom                    = "Cognition → CDR",
+           cdr36_ECogIntT2blom                    = "Everyday function → CDR")
+
+full_join(coef_col(digests$B, names(key_c)) %>% rename(`Model B` = est),
+          coef_col(dig_Bc,    names(key_c)) %>% rename(`Without ceiling` = est),
+          by = "term") %>%
+  arrange(match(term, names(key_c))) %>%
+  mutate(term = key_c[term]) %>% rename(Term = term) %>%
+  kable(caption = "Key coefficients with and without the ECog ceiling group: estimate [95% interval]")
+```
+
+Both models are evaluated at the same levels of brain health, with baseline
+ECog and beta taken from the restricted sample, so the contrasts below differ
+only because of the model.
+
+```{r bc-contrasts}
+cc_ok <- have("Analysis/ceiling_comparison.Rds") &&
+  "Level" %in% names(readRDS("Analysis/ceiling_comparison.Rds"))
+if (cc_ok) {
+  readRDS("Analysis/ceiling_comparison.Rds") %>%
+    filter(Reserve == "Functional") %>%
+    rename(`Model B` = B, `Without ceiling` = B_no_ceiling) %>%
+    mutate(Effect = trimws(eff_labels[Effect]),
+           Level  = lvl_lab[Level]) %>%
+    kable(caption = "High minus low reserve, median [95% interval], at the restricted-sample profiles")
+} else cat("Analysis/ceiling_comparison.Rds not found, or from before the brain-health profiles; rerun src/sensitivity-ecog-ceiling.R.")
+```
+
+Wider intervals are expected from the smaller sample and are not evidence
+either way; what matters is whether the estimates move toward zero.
+
+# Reading these results
+
+- **Reference profiles.** Results are at three levels of brain health, not at
+  diagnostic stages. The support table under "Reference profiles" shows how
+  many people sit near each level and that every reserve cell is inside the
+  observed data.
+- **Weights and intervals.** The models use selection weights as frequency
+  weights, and the weights are estimated. Intervals are somewhat narrower than
+  a full correction would give. The effective sample sizes above indicate by
+  how much.
+- **Reserve contrasts mix two things.** Shifting baseline reserve changes the
+  reference person's expected CDR-SB, and on a bounded scale the same shift in
+  log-odds is worth fewer points near the floor. A reserve contrast therefore
+  reflects that scale effect as well as any interaction; the interaction table
+  above shows the interaction part on its own.
+- **Path-specific effects depend on the order of the decomposition** (everyday
+  function, then the serial path, then cognition). The three paths sum exactly
+  to the indirect effect.
+- **Not reported here on purpose:** proportion mediated (unstable when the
+  direct effect is near zero) and the controlled-direct and mediator-interaction
+  contrasts (`CDE_lo`, `CDE_hi`, `YxM1`, `YxM2`, `M1xM2`), which are non-zero
+  only because of the logit scale. They remain in the saved summary files.
+- **ECog ceiling.** People with high baseline ECog sit near the scale limit,
+  which could weaken the measured everyday-function path for them. Model Bc
+  tests this; see that section.
+- **Models A and B describe different people.** Model B's sample (people with
+  a baseline ECog) has weaker cognition paths than Model A's, for reasons the
+  weights cannot reach. Cognitive reserve is reported from Model A only;
+  Model B is used for functional reserve, and its pathway results are not
+  comparisons with Model A's.
+
+# Summary of results
+
+*Written against the 5 December 2026 knit: the December data tranche, two-step
+selection weights for Models B, Bx and Bc, the corrected reserve cells
+(beta = 0.305 in Model B), and reference profiles at levels of brain health
+for every model, including Models Bx and Bc. The numbers in this section are
+typed in, not computed, so re-check them if any model is refitted.*
+
+## Draft abstract
+
+*Structured, 148 words including headings, for the current results (December
+2026 data, brain-health profiles). Re-check the numbers after any refit.*
+
+**Possible title:** Cognitive and functional reserve and the pathways from
+cortical atrophy to clinical severity in older adults
+
+**Background:** Reserve is usually tested as a moderator of brain–cognition links, yet clinical severity also depends on everyday function.
+
+**Methods:** In 363 UC Davis ADRC participants, Bayesian counterfactual mediation traced how cortical thickness affects CDR Sum of Boxes (CDR-SB) through cognition and informant-rated everyday function, and whether cognitive and functional reserve (performing better than brain health predicts) alter these routes. Effects were evaluated at levels of brain health rather than diagnosis, which reserve shapes.
+
+**Results:** A 1 SD thinner cortex predicted 0.35 to 1.17 more CDR-SB points as brain health worsened; about 70% was mediated, mostly through everyday function. Higher cognitive reserve lowered this cost at every level without weakening any pathway. Higher functional reserve shrank the mediated effect and enlarged the direct effect, leaving the total unchanged.
+
+**Conclusions:** Everyday function is the main route from atrophy to clinical severity, and the two forms of reserve act differently.
+
+## Reference profiles
+
+Every effect is evaluated for a reference person at one of three levels of
+brain health: the mean Union Signature of the cognitively normal, MCI and
+dementia groups (0.36, −0.69 and −1.25; called the CN-, MCI- and
+dementia-level brain below). Demographics are those typical for that brain
+health, and baseline cognition, ECog and CDR are what that brain health
+predicts, so reserve is average at every level. Diagnosis is used only to
+choose the three levels. It is not used to define the reference person,
+because diagnosis is partly an outcome of reserve: the typical person
+diagnosed CN has above-average reserve for their brain, and the typical person
+diagnosed with MCI or dementia below-average, so stage-based profiles mix
+brain health with reserve. Every reserve cell at every level lies inside the
+observed data, and 54 people in Model A (31 in Model B) sit within 0.5 SD of
+the dementia-level brain.
+
+## What the analysis supports
+
+**1. Lower cortical thickness predicts higher later CDR-SB, and the effect
+grows as brain health worsens.** In Model A (n = 363), a further 1 SD of
+thinning adds 0.35 [0.20, 0.56] CDR-SB points at the CN-level brain,
+0.82 [0.48, 1.37] at the MCI-level brain and 1.17 [0.67, 1.91] at the
+dementia-level brain (differences 0.48 [0.27, 0.81] and 0.35 [0.17, 0.58]).
+On a bounded scale modelled with a logit link, the same underlying effect is
+worth more points at higher severity, so the gradient does not by itself show
+that the mechanism changes with brain health.
+
+**2. About 70% of the effect is mediated at every level** (69%, 71%, 73%), and
+the direct effect is credible at every level (0.11 [0.02, 0.22],
+0.23 [0.02, 0.52], 0.32 [0.01, 0.73]). Models B and Bx give smaller totals
+(0.49 and 0.64 at the MCI-level brain), as expected from their samples, and
+less of it is mediated (53% and 64% at that level).
+
+**3. Everyday function carries the largest share of the mediated effect.** At
+the MCI-level brain the path through everyday function alone is
+0.27 [0.11, 0.55], through cognition alone 0.20 [0.10, 0.37], and through
+cognition then everyday function 0.11 [0.04, 0.20]. The ordering is the same
+at every level.
+
+**4. The underlying path coefficients are all in the expected direction with
+intervals excluding zero** (thickness to cognition 0.15, thickness to everyday
+function 0.25, cognition to everyday function 0.59, cognition to CDR −0.81,
+everyday function to CDR −0.78, thickness to CDR −0.20; Model A). These do not
+depend on the reference profiles.
+
+## Who the functional-reserve models describe
+
+Model B needs a baseline ECog, and the people who have one differ from
+Model A's sample in ways the selection weights cannot capture. Fitting
+Model A's formula to Model B's sample weakens thickness to cognition
+(0.132 to 0.077) and cognition to CDR (−0.90 to −0.65). The gap is not era:
+Model A's sample restricted to people scanned from 2005 on, when the ECog was
+in the protocol, matches the full Model A sample (0.136 and −0.88). It is not
+stage either: adding stage to the weights brought Model B's share of impaired
+participants to the target but barely moved these paths. What remains is who
+has a baseline ECog within the same years, most plausibly whether an informant
+was available.
+
+So cognitive reserve is reported from Model A only, and Model B is used for
+functional reserve, which only it can estimate; its pathway results are not
+comparisons with Model A's. Functional reserve applies to participants with a
+baseline ECog. One hypothesis worth checking: the CDR draws on informant
+report, so when an informant is present it may lean less on test performance,
+which would weaken the cognition to CDR path in exactly this group.
+
+## Reserve: what holds and what does not
+
+Reserve here means relative standing: baseline cognition or everyday function,
+holding brain health and demographics constant. High reserve means doing better
+than brain health predicts. Each contrast below is high (+1 SD) minus low
+(−1 SD) reserve in the effect of a 1 SD thinner cortex, in CDR-SB points, with
+the posterior probability of protection (a negative difference) in
+parentheses.
+
+**Cognitive reserve protects at every level of brain health, without weakening
+any link.** In Model A, high cognitive reserve lowers the total effect by
+−0.37 (>99%) at the CN-level brain, −0.56 (94.6%) at the MCI-level brain and
+−0.54 (85.3%) at the dementia-level brain, and the indirect effect by
+−0.32 (>99%), −0.55 (98.7%) and −0.62 (95.9%), mostly through the
+everyday-function path (−0.16, −0.32, −0.38). The direct effect does not
+change. No thickness × baseline cognition interaction is distinguishable from
+zero in any model (the closest is −0.08 [−0.21, 0.04] on CDR in Model A), so
+the protection reflects where high-reserve people sit on the bounded CDR-SB
+scale: better cognition and everyday function along the way keep them lower,
+where the same log-odds effect is worth fewer points. That is a real
+difference in expected clinical severity, and a different claim from
+cognition weakening a pathway. High and low reserve share the same baseline
+CDR within each level, so these contrasts are conservative.
+
+**Functional reserve shifts the route rather than the total.** In Model B
+(n = 220) the indirect effect is smaller with high functional reserve at every
+level (−0.18, −0.42, −0.59; all ≥99%), mostly through the everyday-function
+path (−0.25 (98.9%) at the MCI-level brain against −0.11 (98.1%) through
+cognition). The direct effect moves the other way (+0.06, +0.31, +0.55;
+probability of protection 16.3%, 6.9%, 4.5%), so the total does not change
+(−0.11, −0.11, −0.03).
+
+| Result (high minus low functional reserve) | Model B (n = 220) | Model Bx (modelled ECog, n = 340) | Model Bc (no ceiling, n = 194) |
+|---|---|---|---|
+| Thickness × baseline ECog, CDR equation | −0.20 [−0.36, −0.04] | −0.25 [−0.40, −0.09] | −0.20 [−0.39, −0.02] |
+| Thickness × baseline ECog, everyday-function equation | −0.10 [−0.19, 0.00] | 0.01 [−0.03, 0.06] | −0.05 [−0.17, 0.07] |
+| Direct effect, MCI-level brain | 0.31 [−0.13, 0.78] | 0.51 [0.06, 1.01] | 0.33 [−0.19, 0.89]* |
+| Direct effect, dementia-level brain | 0.55 [−0.12, 1.35] | 0.86 [0.19, 1.58] | 0.56 [−0.22, 1.44]* |
+| Indirect effect, CN-level brain | −0.18 [−0.33, −0.07] | −0.15 [−0.30, −0.03] | −0.17 [−0.37, −0.03]* |
+| Indirect effect, MCI-level brain | −0.42 [−0.85, −0.13] | −0.12 [−0.49, 0.23] | −0.31 [−0.82, 0.07]* |
+| Total effect, MCI-level brain | −0.11 [−0.83, 0.54] | 0.39 [−0.31, 1.13] | 0.01 [−0.85, 0.83]* |
+
+The interaction rows are model coefficients and do not depend on the
+reference profiles. \* Model Bc contrasts use baseline ECog and beta from the
+restricted sample; Model B evaluated the same way gives 0.35, 0.58, −0.21,
+−0.45 and −0.10.
+
+What this establishes:
+
+- **The shift to the direct path is robust in the model and consistent in the
+  contrasts.** The thickness × baseline ECog interaction on the CDR equation
+  excludes zero in all three models (−0.20 to −0.25). The direct-effect
+  contrast points the same way in all three at every level and grows with
+  worse brain health. Its interval excludes zero in Model Bx (0.51 at the
+  MCI-level brain, 0.86 at the dementia-level brain) and just includes it in
+  Models B and Bc, so the effect is clear in the coefficients but only
+  moderately precise in CDR-SB points.
+- **The ceiling does not explain it.** The 26 people at the ceiling were all
+  cognitively normal (15% of that group in Model B). Removing them leaves the
+  CDR interaction unchanged (−0.20 in both) and the direct-effect contrasts
+  essentially unchanged (0.35 to 0.33 at the MCI-level brain, 0.58 to 0.56 at
+  the dementia-level brain).
+- **The protection through the everyday-function path is less secure.** It is
+  clear in Model B at every level, holds at the CN-level brain in all three
+  models, but at the MCI- and dementia-level brain it disappears in Model Bx
+  (−0.12, −0.03) and shrinks without the ceiling group (−0.45 to −0.31,
+  −0.61 to −0.37). Its interaction does the same (−0.10 in Model B, 0.01 in
+  Bx, −0.05 in Bc), and removing the ceiling strengthens the link between
+  baseline and T2 ECog (0.53 to 0.69), as expected if the ceiling compressed
+  scores. Part of this protection may come from the people the ECog measures
+  least well.
+
+What the direct-path shift means: with better baseline everyday function, more
+of atrophy's effect on clinical severity runs through routes other than the
+measured cognition and ECog. That is all a direct effect means here. Candidates
+are sensory loss, physical or motor limitation, mood and apathy, and decline in
+everyday function after the T2 ECog visit that the T3 CDR captures. Kraal et
+al. (2021) found physical function and apathy predict functional reserve, which
+fits the first and third. With the ceiling explanation unlikely, the remaining
+measurement explanations are informant under-reporting of early difficulty and
+regression to the mean among people who look better than expected at baseline.
+
+**The total effect.** Cognitive reserve lowers it at every level, most clearly
+at the CN-level brain. Functional reserve does not change it at any level, in
+any of the three models.
+
+**Why the profiles matter.** Evaluated instead at the typical person in each
+diagnostic group, the same models give a much steeper gradient across stages
+and no cognitive-reserve protection at the dementia stage. That is what
+conditioning on diagnosis should do if reserve affects who is diagnosed:
+people with a dementia-level brain and high reserve are less often diagnosed
+with dementia, so the dementia group is depleted of them. Those stage-based
+results are not reported.
+
+## What changed with the December data
+
+- **Sample:** 429 eligible (unchanged), 363 in Model A (376), 220 in Model B
+  (225), 340 in Model Bx (351), 194 in Model Bc (199). The same 17 people are
+  excluded for an anchor interval over 3 years. Anchor intervals have medians
+  of 1.19, 1.07 and 1.09 years (scan to T3 3.46).
+- **Weights:** Models B, Bx and Bc use two-step weights with stage (effective
+  n 188 of 220 for Model B).
+- **Reserve cells:** raising cognitive reserve now also raises the baseline
+  ECog that counts as average functional reserve. This affects only Model B
+  cells that raise cognitive reserve, none of which are reported; Model B's
+  functional-reserve contrasts are unchanged.
+- **Reference profiles:** levels of brain health replace diagnostic stages.
+- **Results:** the pathway coefficients are essentially unchanged, and so is
+  the functional-reserve CDR interaction.
+
+## How this differs from the September draft
+
+| September draft | Now |
+|---|---|
+| N = 560 (550 and 534 elsewhere) | 1,566 ADRC participants; 429 eligible; 363 in Model A, 220 in Model B |
+| Effects compared across diagnostic stages | Effects at three levels of brain health; diagnosis is partly an outcome of reserve |
+| "Roughly half" mediated, falling from 61% to 44% across stages | About 70% at every level of brain health |
+| Total effects 0.07 / 0.58 / 1.23 (CN / MCI / dementia) | 0.35 / 0.82 / 1.17 at the CN-, MCI- and dementia-level brain (Model A) |
+| Path through everyday function "nearly identical" to the serial path | Everyday-function-only path more than twice the serial path |
+| Cognitive reserve attenuated indirect effects most in MCI; functional reserve most in dementia | Cognitive reserve lowers the effect at every level of brain health, with no interaction on the model scale. Functional reserve shrinks the indirect effect and enlarges the direct effect, leaving the total unchanged |
+| Reserve "independently" buffers | Cognitive reserve lowers the total effect; functional reserve changes its route, not its size |
+| Three stages given equal weight | Every level well supported and inside the observed data |
+| One sample for both reserves | Cognitive reserve from Model A; functional reserve applies to participants with a baseline ECog |
+
+The draft abstract at the top of this summary replaces the September
+abstract, and its title drops the emphasis on dementia.
+
+## Co-author comments this now answers
+
+| Comment | Where it stands |
+|---|---|
+| **Rachel, Charles, Shraddha:** timing between MRI, SENAS and ECog; is time continuous | Anchors are the scan visit and the three visits after it. Median gaps are 1.19, 1.07 and 1.09 years (3.46 years scan to T3); time is continuous in every equation. The participant-characteristics tables above are ready for Table 1. |
+| **Rachel:** adjust for timing | Addressed by design: near-duplicate visits merged, and intervals over 3 years excluded (17 people). An interval-length covariate could be added as a further check. |
+| **Rachel:** attrition and selection; IPW | Selection weights to the eligible MRI cohort are in all models (effective n 359 of 363; 188 of 220), with stage in Model B's. Selection on staying in the study (2.6 versus 7.3 visits) cannot be weighted away, and neither can whatever distinguishes people with a baseline ECog; both belong in the limitations. |
+| **Rachel:** community versus clinic recruitment | Not done. |
+| **Emma:** one mediation approach | Done. Every effect comes from the counterfactual simulation; the product-of-coefficients passage and function are retired. |
+| **Emma:** definition of the indirect effect | Done. The decomposition is defined in `src/helper.R` and sums exactly to the total effect. The order of the decomposition needs stating in the Methods. |
+| **Emma:** how moderation propagates through the simulation | Answered. Cognitive-reserve contrasts come from main effects and the bounded scale; the robust functional-reserve interaction is on the direct path to CDR. |
+| **Emma, Sarah:** what the approach adds; motivation | The pathway results (findings 1 to 4), cognitive reserve's protection at every level of brain health, and the mediated-to-direct shift with functional reserve are what the data support. The introduction and discussion need rewriting around them. |
+| **Charles, Sarah:** model too complex; drop the T0 information | The four T0 sub-models are gone; three equations remain. Baseline cognition, ECog and CDR stay as covariates. A timeline graphic exists in the presentation deck and can be adapted. |
+| **Shraddha, Emma:** manipulate both reserves at once | Not reported. A combined shift needs Model B's cognitive reserve, and cognitive reserve is reported from Model A only because Model B's sample differs. |
+| **Sarah, Rachel:** foreground the cognitive versus functional reserve contrast | Supported, in a different form from the draft: cognitive reserve lowers the effect of atrophy; functional reserve shifts it from mediated to direct. The two come from different samples, which the paper should say. |
+| **Sarah:** is the effect still non-zero in cognitively normal participants | Yes: at the CN-level brain, total, direct and indirect effects are all credible, and small. |
+| **Emma, Shraddha:** large uncertainty in the direct effect at later stages | The reference profiles are now levels of brain health, each well supported (54 people within 0.5 SD of the dementia-level brain in Model A); the direct effect is credible at every level. |
+
+## Still open before redrafting
+
+- **Transition model:** test whether, for the same brain health, higher
+  cognitive reserve lowers the risk of moving from normal cognition to MCI.
+  This is the direct test of the selection-on-reserve explanation.
+- **Informant availability:** check whether lacking a baseline ECog coincides
+  with having no informant, which would explain the Model A versus Model B
+  sample difference.
+- **Everyday-function-path protection:** partly sensitive to the ECog ceiling
+  and not replicated in Model Bx. Worth testing with a function measure that
+  has no ceiling (an IADL scale or a performance-based measure), or reporting
+  as less certain than the direct-path result.
+- **Remaining measurement explanations** for the direct-path shift: informant
+  under-reporting and regression to the mean. A per-draw correlation between
+  the functional-reserve direct and indirect contrasts would show how much the
+  two trade off by construction.
+- **Recruitment source**, for Rachel.
+- **Intervals are slightly too narrow** because the weights are treated as
+  frequency weights; the correction has not been applied.
+- **Race reference category** is still the smallest group (Asian).
+- **Pipeline naming:** `ids_A`/`ids_B` are person ids in
+  `src/selection-weights.R` and posterior draw ids in PART 10. Rename one set
+  before the next full run.
+
+# Appendix: full coefficient tables
+
+```{r appendix, results = "asis"}
+iwalk(digests, \(d, m) {
+  fe <- as.data.frame(d$fixef) %>% rownames_to_column("Term")
+  print(kable(fe, digits = 3, caption = paste("Model", m, "— all population-level coefficients")))
+  cat("\n\n")
+})
+```
+
+```{r session}
+sessionInfo()
+```

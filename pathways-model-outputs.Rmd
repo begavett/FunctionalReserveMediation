@@ -1,0 +1,520 @@
+---
+title: "Pathways Model Outputs"
+author: "Brandon Gavett"
+date: "`r Sys.Date()`"
+output:
+  html_document:
+    toc: true
+    toc_depth: 3
+    toc_float:
+      collapsed: false
+      smooth_scroll: true
+    number_sections: true
+    code_folding: hide
+    df_print: kable
+---
+
+
+```{r setup, include = FALSE}
+# Knit from the project root (next to Analysis/ and Data/).
+knitr::opts_chunk$set(echo = FALSE, message = FALSE, warning = FALSE,
+                      fig.width = 10, dpi = 150)
+library(brms); library(dplyr); library(tidyr); library(purrr)
+library(knitr); library(ggplot2); library(DiagrammeR); library(kableExtra)
+blue <- "#156082"; orange <- "#E97132"
+stage_lab <- c(Normal = "CN", MCI = "MCI", Dementia = "Dementia")
+options(width = 140)
+
+# ---- sample and weights -----------------------------------------------------
+dat_adrc <- readRDS("Data/dat_adrc.Rds")
+persons1 <- readRDS("Analysis/full_data_first_imputation.Rds") %>% filter(is_prow)
+
+flow <- dat_adrc %>%
+  distinct(id, us_pos, n_after, eligible, spacing_excluded) %>%
+  summarise(all       = n(),
+            mri       = sum(!is.na(us_pos)),
+            enough    = sum(!is.na(us_pos) & n_after >= 3),
+            spacing   = sum(spacing_excluded),
+            eligible  = sum(eligible))
+n_A <- sum(persons1$is_prow_A)
+n_B <- sum(persons1$is_prow_B)
+
+w_desc <- function(w) {
+  sprintf("range %.2f to %.2f, effective n %.0f",
+          min(w), max(w), sum(w)^2 / sum(w^2))
+}
+wA_txt <- w_desc(persons1$wA[persons1$is_prow_A])
+wB_txt <- w_desc(persons1$wB[persons1$is_prow_B])
+
+# ---- balance against the weighting target -----------------------------------
+# Standardized difference = (sample mean - target mean) / target SD, before
+# and after weighting. Needs Analysis/selection_weights.Rds, saved by
+# src/selection-weights.R.
+has_sw <- file.exists("Analysis/selection_weights.Rds")
+if (has_sw) {
+  sw <- readRDS("Analysis/selection_weights.Rds")
+  tg <- sw$target %>% left_join(sw$wts, by = "id")
+  covs <- tg %>% transmute(
+    Age = age70 + 70, `Education (years)` = edu12 + 12, Female = female,
+    `APOE e4 carrier` = as.numeric(e4_f == "carrier"),
+    `APOE e4 unknown` = as.numeric(e4_f == "unknown"),
+    Visits = n_visits, `Follow-up (years)` = follow_up, `Scan year` = scan_yr,
+    `MCI or dementia at scan` = impaired)
+  for (r in levels(tg$race_f)) covs[[paste("Race:", r)]] <- as.numeric(tg$race_f == r)
+
+  smd <- function(x, in_s, w) {
+    m_t <- mean(x, na.rm = TRUE); s_t <- sd(x, na.rm = TRUE)
+    ok  <- in_s & !is.na(x)
+    tibble(Unweighted = (mean(x[ok]) - m_t) / s_t,
+           Weighted   = (weighted.mean(x[ok], w[ok]) - m_t) / s_t)
+  }
+  bal <- bind_rows(
+    `Model A` = imap_dfr(covs, \(x, v) smd(x, tg$in_A, tg$wA) %>% mutate(Variable = v)),
+    `Model B` = imap_dfr(covs, \(x, v) smd(x, tg$in_B, tg$wB) %>% mutate(Variable = v)),
+    .id = "Model") %>%
+    pivot_longer(c(Unweighted, Weighted), names_to = "Sample", values_to = "SMD") %>%
+    mutate(Variable = factor(Variable, levels = rev(names(covs))))
+}
+
+fig_balance <- function(m) {
+  ggplot(filter(bal, Model == m), aes(SMD, Variable, colour = Sample, shape = Sample)) +
+    annotate("rect", xmin = -0.1, xmax = 0.1, ymin = -Inf, ymax = Inf, alpha = 0.08) +
+    geom_vline(xintercept = 0, colour = "grey50") +
+    geom_point(size = 2.5) +
+    labs(x = "Standardized difference from the eligible cohort (shaded: within 0.1)",
+         y = NULL, colour = NULL, shape = NULL) +
+    theme_bw() + theme(legend.position = "bottom")
+}
+fig_weights <- function(w) {
+  ggplot(tibble(w = w), aes(w)) + geom_histogram(bins = 30, fill = "grey60", colour = "white") +
+    labs(x = "Weight (trimmed, mean 1)", y = "People") + theme_bw()
+}
+
+# ---- counterfactual summaries -----------------------------------------------
+levels_us <- c(CN = "CN", MCI = "MCI", Dementia = "Dementia")
+lvl_lab   <- c(CN = "CN-level brain", MCI = "MCI-level brain",
+               Dementia = "Dementia-level brain")
+eff_lab   <- c(TE = "Total", NDE = "Direct", NIE = "Indirect (all paths)",
+               NIE_M2 = "via ECog only", NIE_M1 = "via cognition only",
+               NIE_M1M2 = "via cognition then ECog")
+read_us <- function(m) map(levels_us, \(l) readRDS(sprintf("Analysis/med_summary_%s_us_%s.Rds", m, l)))
+
+tidy_eff <- function(d) d %>%
+  mutate(Level  = factor(lvl_lab[Level], levels = lvl_lab),
+         Effect = factor(eff_lab[Effect], levels = rev(eff_lab)))
+
+cells <- function(sl) {
+  imap_dfr(sl, \(s, lvl) s$med_results %>% mutate(Level = lvl)) %>%
+    filter(Effect %in% names(eff_lab)) %>%
+    tidy_eff()
+}
+
+contrast <- function(sl, hi, lo, label) {
+  imap_dfr(sl, \(s, lvl) map_dfr(names(eff_lab), \(e) {
+    d <- s$effect_draws[[hi]][[e]] - s$effect_draws[[lo]][[e]]
+    tibble(Level = lvl, Effect = e, Median = median(d),
+           Low95 = quantile(d, .025), Hi95 = quantile(d, .975), P = mean(d < 0))
+  })) %>% mutate(Reserve = label) %>% tidy_eff()
+}
+
+level_contrast <- function(sl) {
+  pairs <- list(c("MCI", "CN"), c("Dementia", "MCI"))
+  map_dfr(pairs, \(p) map_dfr(c("TE", "NDE", "NIE"), \(e) {
+    d <- sl[[p[1]]]$effect_draws[["CR0_FR0"]][[e]] - sl[[p[2]]]$effect_draws[["CR0_FR0"]][[e]]
+    tibble(Contrast = paste(lvl_lab[p[1]], "minus", lvl_lab[p[2]]),
+           Effect = factor(eff_lab[e], levels = rev(eff_lab)),
+           Median = median(d), Low95 = quantile(d, .025), Hi95 = quantile(d, .975))
+  }))
+}
+
+# ---- figures ----------------------------------------------------------------
+fig_avg <- function(sl) {
+  cells(sl) %>% filter(CR == 0, FR == 0) %>%
+    ggplot(aes(Median, Effect, xmin = Low95, xmax = Hi95)) +
+    geom_vline(xintercept = 0, linetype = 2, colour = "grey60") +
+    geom_pointrange() +
+    facet_wrap(~ Level) +
+    labs(x = "CDR-SB change for 1 SD thinner cortex (median, 95% interval)", y = NULL) +
+    theme_bw()
+}
+
+fig_cells <- function(sl, reserve = c("Cognitive", "Functional")) {
+  reserve <- match.arg(reserve)
+  d <- cells(sl) %>% filter(Effect %in% eff_lab[c("TE", "NDE", "NIE")])
+  d <- if (reserve == "Cognitive") d %>% filter(FR == 0) %>% mutate(Reserve = reserve, Shift = CR)
+       else                        d %>% filter(CR == 0) %>% mutate(Reserve = reserve, Shift = FR)
+  ggplot(d, aes(Shift, Median, ymin = Low95, ymax = Hi95, colour = Reserve, fill = Reserve)) +
+    geom_hline(yintercept = 0, linetype = 2, colour = "grey60") +
+    geom_ribbon(alpha = 0.15, colour = NA) +
+    geom_line() + geom_point() +
+    facet_grid(Effect ~ Level, scales = "free_y") +
+    scale_x_continuous(breaks = c(-1, 0, 1), labels = c("-1 SD", "0", "+1 SD")) +
+    labs(x = "Baseline reserve", y = "CDR-SB change for 1 SD thinner cortex") +
+    theme_bw() + theme(legend.position = "bottom")
+}
+
+fig_contrast <- function(d) {
+  ggplot(d, aes(Median, Effect, xmin = Low95, xmax = Hi95, colour = Reserve)) +
+    geom_vline(xintercept = 0, linetype = 2, colour = "grey60") +
+    geom_pointrange(position = position_dodge(width = 0.6)) +
+    geom_text(aes(x = Hi95, label = sprintf("%.0f%%", 100 * P)),
+              position = position_dodge(width = 0.6), hjust = -0.2, size = 2.8,
+              show.legend = FALSE) +
+    facet_wrap(~ Level) +
+    scale_x_continuous(expand = expansion(mult = c(0.05, 0.2))) +
+    labs(x = "High minus low reserve (median, 95% interval); label = P(protective)",
+         y = NULL, colour = NULL) +
+    theme_bw() + theme(legend.position = "bottom")
+}
+
+fig_levels <- function(sl) {
+  ggplot(level_contrast(sl), aes(Median, Effect, xmin = Low95, xmax = Hi95)) +
+    geom_vline(xintercept = 0, linetype = 2, colour = "grey60") +
+    geom_pointrange() +
+    facet_wrap(~ Contrast) +
+    labs(x = "Difference in CDR-SB change (median, 95% interval), average reserve", y = NULL) +
+    theme_bw()
+}
+
+# ---- participant tables -------------------------------------------------
+scan_rows <- dat_adrc %>% filter(T0 == 0) %>% distinct(id, .keep_all = TRUE) %>%
+  transmute(id, age = aget89_bl + time, female, education, race)
+fu <- dat_adrc %>% filter(!is.na(T3)) %>% group_by(id) %>%
+  summarise(visits = n(), t0_t3 = -first(T3[T0 == 0]), .groups = "drop")
+demo <- persons1 %>% select(id, dxmri1, is_prow_A, is_prow_B) %>%
+  left_join(scan_rows, by = "id") %>% left_join(fu, by = "id") %>%
+  mutate(Stage = factor(stage_lab[as.character(dxmri1)], levels = c("CN", "MCI", "Dementia")))
+
+race_lab <- c(Asian = "Asian", Black = "Black", LatinX = "Hispanic", White = "White")
+
+part_tab <- function(flag) {
+  d   <- filter(demo, .data[[flag]])
+  grp <- c(list(Total = d), split(d, d$Stage))
+  ms  <- function(x) sprintf("%.1f (%.1f)", mean(x, na.rm = TRUE), sd(x, na.rm = TRUE))
+  np  <- function(x) { x <- x[!is.na(x)]; sprintf("%d (%.0f%%)", sum(x), 100 * mean(x)) }
+  rows <- c(list(N = \(g) as.character(nrow(g)),
+                 Age = \(g) ms(g$age),
+                 Female = \(g) np(g$female == 1),
+                 `Education (years)` = \(g) ms(g$education)),
+            map(set_names(names(race_lab), race_lab), \(r) \(g) np(g$race == r)),
+            list(Visits = \(g) ms(g$visits),
+                 `T0 to T3 (years)` = \(g) ms(g$t0_t3)))
+  out <- map_dfc(grp, \(g) map_chr(rows, \(f) f(g)))
+  bind_cols(` ` = names(rows), out) %>% rename(Dem = Dementia)
+}
+
+style_tab <- function(df, caption) {
+  kable(df, caption = caption, align = c("l", rep("c", ncol(df) - 1))) %>%
+    kable_styling(full_width = FALSE, bootstrap_options = c("striped", "condensed")) %>%
+    row_spec(0, bold = TRUE, color = "white", background = blue) %>%
+    pack_rows("Race/ethnicity", 5, 8, bold = FALSE)
+}
+
+```
+
+# Hypothesized Model
+
+![&nbsp;](Manuscript/Figures/Figure1.png)
+
+# Participant flow
+
+```{r stale-check, results = "asis"}
+# Data/dat_adrc.Rds must come from the same run as the models. If it is older,
+# its eligible count will not match the weighting target saved with the
+# weights, and every count below is wrong.
+if (has_sw && flow$eligible != nrow(sw$target)) {
+  cat(sprintf(paste0("**Data/dat_adrc.Rds is out of date:** it gives %d eligible ",
+                     "participants, but the weighting target has %d. Re-save it from ",
+                     "the current run before using the counts in this report.\n\n"),
+              flow$eligible, nrow(sw$target)))
+}
+```
+
+```{r, fig.height = 7}
+box <- function(...) paste(..., sep = "\\n")
+dot <- sprintf('
+digraph flow {
+  graph [rankdir = TB, splines = ortho, nodesep = 0.6, ranksep = 0.35]
+  node  [shape = box, fontname = Helvetica, fontsize = 11, width = 3.2, style = filled, fillcolor = white]
+  edge  [arrowsize = 0.7]
+
+  a  [label = "%s"]
+  b  [label = "%s"]
+  c  [label = "%s", fillcolor = "#EEEEEE"]
+  d  [label = "%s"]
+  e  [label = "%s"]
+
+  node [width = 3.4, fontsize = 10]
+  x1 [label = "%s"]
+  x2 [label = "%s"]
+  x3 [label = "%s"]
+  x4 [label = "%s"]
+
+  node [shape = point, width = 0, height = 0, label = ""]
+  p1; p2; p3; p4
+
+  a -> p1 [arrowhead = none]; p1 -> b; p1 -> x1
+  b -> p2 [arrowhead = none]; p2 -> c; p2 -> x2
+  c -> p3 [arrowhead = none]; p3 -> d; p3 -> x3
+  d -> p4 [arrowhead = none]; p4 -> e; p4 -> x4
+  {rank = same; p1; x1} {rank = same; p2; x2} {rank = same; p3; x3} {rank = same; p4; x4}
+}',
+  box("UC Davis ADRC participants", paste("n =", flow$all)),
+  box("With an MRI scan", paste("n =", flow$mri)),
+  box("Eligible: scan plus 3 later visits,", "intervals of 3 years or less",
+      "(weighting target)", paste("n =", flow$eligible)),
+  box("Model A: cognitive reserve", paste("n =", n_A)),
+  box("Model B: functional reserve", paste("n =", n_B)),
+  box("No MRI scan", paste("n =", flow$all - flow$mri)),
+  box(paste("Fewer than 3 visits after the scan, n =", flow$mri - flow$enough),
+      paste("Interval between visits over 3 years, n =", flow$enough - flow$eligible)),
+  box("Missing baseline cognition or CDR", "at the scan visit", paste("n =", flow$eligible - n_A)),
+  box("No ECog at the scan visit", paste("n =", n_A - n_B)))
+grViz(dot)
+```
+
+# Model A
+
+## Sample and weights
+
+```{r}
+style_tab(part_tab("is_prow_A"), "Participants: cognitive reserve sample (Model A)")
+```
+
+CN, MCI and Dem are diagnosis at the scan visit. Age is at the scan; T0 to T3
+is years from the scan to the CDR-SB anchor visit.
+
+- Weighting target: the `r flow$eligible` eligible participants (see Participant flow).
+- Model A sample: eligible participants with baseline cognition and baseline CDR at the scan visit, n = `r n_A`.
+- Weights: logistic regression for being in the Model A sample among the eligible, on age, education, sex, race/ethnicity, APOE ε4, number of visits, years of follow-up and scan year (WeightIt, glm, ATE).
+- Weights trimmed at the 99th percentile, scaled to mean 1 (`r wA_txt`), and used as frequency weights in brms.
+
+```{r, fig.height = 4.5, eval = has_sw}
+fig_balance("Model A")
+```
+
+```{r, fig.height = 2.5, fig.width = 5}
+fig_weights(persons1$wA[persons1$is_prow_A])
+```
+
+## Model
+
+```{r}
+med_A <- readRDS("Analysis/med_A.rds")
+summary(med_A)
+```
+
+```{r}
+d <- med_A$data
+tibble(Equation = c("VMEFIntT1blom", "ECogIntT2blom", "cdr36"),
+       People   = c(n_distinct(d$id[d$is_prow_A]), n_distinct(d$id[d$is_prow_A]),
+                    n_distinct(d$id[d$cdr_obs_A])),
+       Rows     = c(sum(d$is_prow_A), sum(d$is_prow_A), sum(d$cdr_obs_A))) %>% kable()
+```
+
+```{r}
+sA <- read_us("A")
+```
+
+## Reference profiles
+
+```{r}
+us <- readRDS("Analysis/us_profile_results.Rds")
+kable(us$profiles, digits = 3)
+# kable(us$check)
+# kable(summarise(us$beta, beta = mean(beta), fr_sd = mean(fr_sd)), digits = 3)
+```
+
+## Effects at average reserve
+
+```{r, fig.height = 3.5}
+fig_avg(sA)
+```
+
+## Direct and indirect effects
+
+```{r, fig.height = 3.6, fig.width = 8}
+pw <- imap_dfr(sA, \(s, l) s$med_results %>%
+                 filter(CR == 0, FR == 0, Effect %in% c("TE", "NDE", "NIE")) %>%
+                 mutate(Level = l)) %>%
+  select(Level, Effect, Median) %>%
+  pivot_wider(names_from = Effect, values_from = Median)
+
+pw %>%
+  transmute(Level, Indirect = NIE, Direct = NDE) %>%
+  pivot_longer(-Level, names_to = "Part", values_to = "Value") %>%
+  mutate(Level = factor(lvl_lab[Level], levels = rev(lvl_lab)),
+         Part  = factor(Part, levels = c("Direct", "Indirect"))) %>%
+  ggplot(aes(Value, Level, fill = Part)) +
+  geom_col(width = 0.6) +
+  scale_fill_manual(values = c(Indirect = blue, Direct = orange),
+                    breaks = c("Indirect", "Direct"),
+                    labels = c("Indirect (through cognition and ECog)", "Direct")) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.05))) +
+  labs(x = "Increase in CDR-SB for a cortex 1 SD thinner", y = NULL, fill = NULL,
+       caption = sprintf("Total effects: %s points; %s mediated.",
+                         paste(sprintf("%.2f", pw$TE), collapse = ", "),
+                         paste(sprintf("%.0f%%", 100 * pw$NIE / pw$TE), collapse = ", "))) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", panel.grid.major.y = element_blank(),
+        plot.caption = element_text(hjust = 0))
+```
+
+## Where the indirect effect runs
+
+```{r, fig.height = 3, fig.width = 10}
+path_lab <- c(NIE_M2 = "Everyday function only", NIE_M1 = "Cognition only",
+              NIE_M1M2 = "Cognition → everyday function")
+imap_dfr(sA, \(s, l) s$med_results %>%
+           filter(CR == 0, FR == 0, Effect %in% names(path_lab)) %>%
+           mutate(Level = l)) %>%
+  mutate(Path  = factor(path_lab[Effect], levels = rev(path_lab)),
+         Level = factor(lvl_lab[Level], levels = lvl_lab)) %>%
+  ggplot(aes(Median, Path)) +
+  geom_col(fill = blue, width = 0.6) +
+  geom_text(aes(label = sprintf("%.2f", Median)), hjust = -0.2,
+            colour = blue, fontface = "bold", size = 3.5) +
+  facet_wrap(~ Level, nrow = 1) +
+  scale_x_continuous(expand = expansion(mult = c(0, 0.3))) +
+  labs(x = "Indirect effect, CDR-SB points (median)", y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid.major.y = element_blank(), strip.text = element_text(face = "bold"))
+```
+
+## Differences between levels of brain health
+
+```{r, fig.height = 2.8}
+fig_levels(sA)
+```
+
+## Effects across cognitive reserve
+
+```{r, fig.height = 6}
+fig_cells(sA)
+```
+
+## Cognitive reserve: +1 minus -1 SD
+
+```{r, fig.height = 4}
+fig_contrast(contrast(sA, "CR1_FR0", "CR-1_FR0", "Cognitive")) +
+  theme(legend.position = "none")
+```
+
+## Posterior probabilities of being protective
+
+High (+1 SD) minus low (−1 SD) reserve, median (probability protective).
+Bold: probability protective above 97.5%. Red: below 2.5% (the effect is
+larger with high reserve).
+
+```{r}
+pp_styled <- function(sl, hi, lo) {
+  rows <- c(TE = "US → CDR-SB (total effect)", NDE = "US → CDR-SB (direct effect)",
+            NIE = "Joint natural indirect effect", NIE_M1 = "US → SENAS → CDR-SB",
+            NIE_M2 = "US → ECog → CDR-SB", NIE_M1M2 = "US → SENAS → ECog → CDR-SB")
+  pct <- function(p) ifelse(p > 0.995, ">99%", ifelse(p < 0.005, "<1%", sprintf("%.1f%%", 100 * p)))
+  d   <- map(sl, \(s) map(names(rows), \(e) s$effect_draws[[hi]][[e]] - s$effect_draws[[lo]][[e]]))
+  P   <- sapply(d, \(lv) sapply(lv, \(x) mean(x < 0)))
+  txt <- sapply(d, \(lv) sapply(lv, \(x) sprintf("%.2f (%s)", median(x), pct(mean(x < 0)))))
+  colnames(txt) <- lvl_lab[names(sl)]
+  list(table = bind_cols(Pathway = unname(rows), as_tibble(txt)), P = P)
+}
+# Bold: P(protective) > 97.5%; red: P(protective) < 2.5%
+style_pp <- function(x, caption) {
+  out <- kable(x$table, caption = caption, align = c("l", "c", "c", "c")) %>%
+    kable_styling(full_width = FALSE, bootstrap_options = c("striped", "condensed")) %>%
+    row_spec(0, bold = TRUE, color = "white", background = blue)
+  for (j in seq_len(ncol(x$P)))
+    out <- column_spec(out, j + 1, bold = x$P[, j] > 0.975,
+                       color = ifelse(x$P[, j] < 0.025, "red", "black"))
+  out
+}
+style_pp(pp_styled(sA, "CR1_FR0", "CR-1_FR0"), "Cognitive reserve (Model A)")
+```
+
+# Model B
+
+## Sample and weights
+
+```{r}
+style_tab(part_tab("is_prow_B"), "Participants: functional reserve sample (Model B)")
+```
+
+CN, MCI and Dem are diagnosis at the scan visit. Age is at the scan; T0 to T3
+is years from the scan to the CDR-SB anchor visit.
+
+- Model B sample: Model A participants with an observed ECog at the scan visit, n = `r n_B`.
+- Weights, two steps: the Model A weight, multiplied by a weight for having a baseline ECog within the Model A sample (same predictors plus MCI or dementia at the scan).
+- The product targets the same eligible population as Model A.
+- Weights trimmed at the 99th percentile, scaled to mean 1 (`r wB_txt`), and used as frequency weights in brms.
+
+```{r, fig.height = 4.5, eval = has_sw}
+fig_balance("Model B")
+```
+
+```{r, fig.height = 2.5, fig.width = 5}
+fig_weights(persons1$wB[persons1$is_prow_B])
+```
+
+## Model
+
+```{r}
+med_B <- readRDS("Analysis/med_B.rds")
+summary(med_B)
+```
+
+```{r}
+d <- med_B$data
+tibble(Equation = c("VMEFIntT1blom", "ECogIntT2blom", "cdr36"),
+       People   = c(n_distinct(d$id[d$is_prow_B]), n_distinct(d$id[d$is_prow_B]),
+                    n_distinct(d$id[d$cdr_obs_B])),
+       Rows     = c(sum(d$is_prow_B), sum(d$is_prow_B), sum(d$cdr_obs_B))) %>% kable()
+```
+
+```{r}
+sB <- read_us("B")
+cat("fr_on_cr =", sB[[1]]$fr_on_cr, "\n")
+```
+
+## Reference profiles
+
+```{r}
+us <- readRDS("Analysis/us_profile_results.Rds")
+kable(us$profiles, digits = 3)
+# kable(us$check)
+# kable(summarise(us$beta, beta = mean(beta), fr_sd = mean(fr_sd)), digits = 3)
+```
+
+## Effects at average reserve
+
+```{r, fig.height = 3.5}
+fig_avg(sB)
+```
+
+## Differences between levels of brain health
+
+```{r, fig.height = 2.8}
+fig_levels(sB)
+```
+
+## Effects across functional reserve
+
+```{r, fig.height = 6}
+fig_cells(sB, "Functional")
+```
+
+## Functional reserve: +1 minus -1 SD
+
+```{r, fig.height = 4}
+fig_contrast(contrast(sB, "CR0_FR1", "CR0_FR-1", "Functional")) +
+  theme(legend.position = "none")
+```
+
+## Posterior probabilities of being protective
+
+High (+1 SD) minus low (−1 SD) reserve, median (probability protective).
+Bold: probability protective above 97.5%. Red: below 2.5% (the effect is
+larger with high reserve).
+
+```{r}
+style_pp(pp_styled(sB, "CR0_FR1", "CR0_FR-1"), "Functional reserve (Model B)")
+```
